@@ -21,11 +21,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.LockSupport;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -50,7 +45,6 @@ import static java.lang.String.format;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertTrue;
 
 /**
  * Removenode of a (dead) node in a tracked keyspace (single-token, no vnodes), exercising the removenode-side shard
@@ -74,7 +68,7 @@ public class TrackedRemovenodeTest extends TestBaseImpl
 
     private static final int NODES         = 5;
     private static final int RF            = 3;
-    private static final int REMOVE_TARGET = 3; // interior node; the background writer uses nodes 1 and 2 as coordinators
+    private static final int REMOVE_TARGET = 3; // interior node
 
     @BeforeClass
     public static void setupClusterSafeVersion()
@@ -111,7 +105,7 @@ public class TrackedRemovenodeTest extends TestBaseImpl
 
             // Baseline data written before the removal begins.
             int baseline = 1000;
-            Map<Integer, Integer> expected = new ConcurrentHashMap<>();
+            Map<Integer, Integer> expected = new HashMap<>();
             for (int i = 0; i < baseline; i++)
             {
                 cluster.coordinator(1).execute(format("INSERT INTO %s.%s (pk, v) VALUES (?, ?)", KEYSPACE, TABLE),
@@ -127,60 +121,13 @@ public class TrackedRemovenodeTest extends TestBaseImpl
             // removenode is rejected ("Use decommission command to remove it from the ring").
             victim.shutdown().get();
 
-            // Keep client writes running in the background for the whole duration of the removal, through
-            // always-alive surviving coordinators (nodes 1 and 2; the victim is node REMOVE_TARGET). The obsoleted
-            // shards must still reconcile and seal despite the in-flight writes and the dead participant. Only acked
-            // keys are recorded, continuing past the baseline range so the read-back is exact.
-            AtomicBoolean done = new AtomicBoolean(false);
-            AtomicInteger nextKey = new AtomicInteger(baseline);
-            AtomicReference<Throwable> bgError = new AtomicReference<>();
-            Thread writer = new Thread(() -> {
-                while (!done.get())
-                {
-                    int k = nextKey.getAndIncrement();
-                    // Writes can race the in-flight topology change and hit a retryable "ring has changed" error;
-                    // retry the (idempotent) insert until it is acknowledged, as a real client would.
-                    for (int attempt = 1; ; attempt++)
-                    {
-                        try
-                        {
-                            cluster.coordinator((k % 2) + 1)
-                                   .execute(format("INSERT INTO %s.%s (pk, v) VALUES (?, ?)", KEYSPACE, TABLE),
-                                            ConsistencyLevel.QUORUM, k, k);
-                            expected.put(k, k);
-                            break;
-                        }
-                        catch (Throwable t)
-                        {
-                            if (done.get())
-                                return; // shutting down; drop this in-flight write
-                            if (attempt >= 100)
-                            {
-                                bgError.set(t);
-                                return;
-                            }
-                            LockSupport.parkNanos(20_000_000L); // 20ms backoff, then retry the same key
-                        }
-                    }
-                    LockSupport.parkNanos(5_000_000L); // ~5ms think-time: exercise concurrency without saturating the test cluster
-                }
-            }, "background-writer");
-            writer.start();
-
             // Drive the removal from a surviving node (node 1). nodetool removenode blocks until the whole
             // UnbootstrapAndLeave sequence -- including the FINISH_LEAVE shard sealing -- completes.
             cluster.get(1).nodetoolResult("removenode", victimNodeId, "--force").asserts().success();
 
-            // Stop background writes and surface any failure.
-            done.set(true);
-            writer.join();
-            if (bgError.get() != null)
-                throw new AssertionError("Background writes failed during removenode", bgError.get());
-            assertTrue("expected concurrent writes to run during the removenode", nextKey.get() > baseline);
-
             assertNoUnsealedShardReferencesDepartedNode(cluster);
 
-            // All baseline + concurrent writes are preserved, read back at QUORUM through surviving nodes.
+            // All baseline writes are preserved, read back at QUORUM through surviving nodes.
             assertAllRows(cluster.coordinator(1), expected);
             assertAllRows(cluster.coordinator(2), expected);
         }

@@ -15,13 +15,18 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.cassandra.replication;
+package org.apache.cassandra.exceptions;
 
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 
-public class UnknownShardException extends IllegalStateException
+public class UnknownShardException extends RuntimeException
 {
+    public UnknownShardException(String message)
+    {
+        super(message);
+    }
+
     public UnknownShardException(Token token, String keyspace)
     {
         super(String.format("Could not find token %s in shards for keyspace %s", token, keyspace));

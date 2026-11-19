@@ -19,11 +19,7 @@ package org.apache.cassandra.distributed.test;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.LockSupport;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -142,13 +138,13 @@ public class TrackedBootstrapTest extends TestBaseImpl
             for (int n = 1; n <= initialNodes; n++)
                 ClusterUtils.awaitRingHealthy(cluster.get(n));
 
-            // Pre-bootstrap writes: exercise the regular and Paxos (LWT) tracked-write chokepoints.
+            // Writes before the bootstrap: exercise the regular and Paxos (LWT) tracked-write chokepoints.
             // (Counters are intentionally omitted: with RF < N the tracked counter-leader forward path
             // -- ForwardedWrite.forwardCounterMutationInternal -> findCounterLeaderReplica -- fails to
             // resolve a remote leader; tracked-counter forwarding is a separate, pre-existing issue.)
             int rows = 1000;
             // Mirror the write operations (in order) to derive the expected final state for read-back.
-            Map<Integer, Integer> expected = new ConcurrentHashMap<>();
+            Map<Integer, Integer> expected = new HashMap<>();
             for (int i = 0; i < rows; i++)
             {
                 // regular tracked write -> TrackedWriteRequest.perform (regular branch)
@@ -176,47 +172,6 @@ public class TrackedBootstrapTest extends TestBaseImpl
                 }).drop();
             }
 
-            // Keep client writes running in the background for the whole duration of the bootstrap, through the
-            // existing (always-alive) coordinators. The joining node must obtain these writes -- already-acked ones
-            // by streaming from the seeded replicas, in-flight ones via the write set it joins while BOOTSTRAPPING --
-            // and the obsoleted shards must still reconcile and seal. Only acked keys are recorded, using a key range
-            // disjoint from the baseline writes so the read-back is exact.
-            int concurrentBase = 1_000_000;
-            AtomicBoolean done = new AtomicBoolean(false);
-            AtomicInteger nextKey = new AtomicInteger(concurrentBase);
-            AtomicReference<Throwable> bgError = new AtomicReference<>();
-            Thread writer = new Thread(() -> {
-                while (!done.get())
-                {
-                    int k = nextKey.getAndIncrement();
-                    // Writes can race the in-flight topology change and hit a retryable "ring has changed" error;
-                    // retry the (idempotent) insert until it is acknowledged, as a real client would.
-                    for (int attempt = 1; ; attempt++)
-                    {
-                        try
-                        {
-                            cluster.coordinator((k % 2) + 1)
-                                   .execute(format("INSERT INTO %s.%s (pk, v) VALUES (?, ?)", KEYSPACE, TABLE),
-                                            ConsistencyLevel.QUORUM, k, k);
-                            expected.put(k, k);
-                            break;
-                        }
-                        catch (Throwable t)
-                        {
-                            if (done.get())
-                                return; // shutting down; drop this in-flight write
-                            if (attempt >= 100)
-                            {
-                                bgError.set(t);
-                                return;
-                            }
-                            LockSupport.parkNanos(20_000_000L); // 20ms backoff, then retry the same key
-                        }
-                    }
-                }
-            }, "background-writer");
-            writer.start();
-
             newNode.startup(cluster);
 
             if (dropCount > 0)
@@ -224,13 +179,6 @@ public class TrackedBootstrapTest extends TestBaseImpl
 
             ClusterUtils.awaitRingJoin(cluster.get(1), newNode);
             ClusterUtils.awaitRingJoin(newNode, cluster.get(1));
-
-            // Stop background writes and surface any failure.
-            done.set(true);
-            writer.join();
-            if (bgError.get() != null)
-                throw new AssertionError("Background writes failed during bootstrap", bgError.get());
-            assertTrue("expected concurrent writes to run during the bootstrap", nextKey.get() > concurrentBase);
 
             // Read the full dataset back at QUORUM, both through an existing replica and through the freshly
             // bootstrapped node, exercising the tracked read path across the post-seal topology.

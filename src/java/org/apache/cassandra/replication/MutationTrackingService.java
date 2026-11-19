@@ -63,6 +63,7 @@ import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.RequestFailure;
+import org.apache.cassandra.exceptions.UnknownShardException;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -88,7 +89,6 @@ import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.NoSpamLogger;
-import org.apache.cassandra.utils.concurrent.AsyncPromise;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static java.lang.String.format;
@@ -430,18 +430,26 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         activeReconciler.schedule(transfer.id(), onHost, ActiveLogReconciler.Priority.REGULAR);
     }
 
-    public void updateReplicatedOffsets(String keyspace, long sinceEpoch, Range<Token> range, Participants participants,
+    public void updateReplicatedOffsets(String keyspace, long sinceEpoch, Range<Token> range,
                                         List<? extends Offsets> offsets, boolean durable, InetAddressAndPort onHost)
     {
         shardLock.readLock().lock();
         try
         {
-            if (keyspaceShards.get(keyspace) == null)
+            KeyspaceShards shards = keyspaceShards.get(keyspace);
+            if (shards == null)
             {
-                noSpamLogger.debug("Discarding replicated offsets for unknown keyspace {} from {}", keyspace, onHost);
+                noSpamLogger.info("Discarding replicated offsets for unknown keyspace {} from {}", keyspace, onHost);
                 return;
             }
-            Shard shard = getOrCreateShard(keyspace, sinceEpoch, range, participants);
+
+            Shard shard = shards.get(range, sinceEpoch);
+            if (shard == null)
+            {
+                onReplicatedOffsetsForUnknownShard(keyspace, sinceEpoch, range, onHost);
+                return;
+            }
+
             shard.updateReplicatedOffsets(offsets, durable, onHost);
         }
         finally
@@ -450,6 +458,23 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         }
 
         notifySyncCoordinators(keyspace, range);
+    }
+
+    private static void onReplicatedOffsetsForUnknownShard(String keyspace, long sinceEpoch, Range<Token> range, InetAddressAndPort onHost)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        Epoch shardEpoch = Epoch.create(sinceEpoch);
+        if (shardEpoch.isAfter(metadata.epoch))
+        {
+            noSpamLogger.info("Discarding replicated offsets from {} for unknown shard {}@{} of keyspace {}; catching up from epoch {}",
+                              onHost, range, sinceEpoch, keyspace, metadata.epoch);
+            ClusterMetadataService.instance().fetchLogFromPeerOrCMSAsync(metadata, onHost, shardEpoch);
+        }
+        else
+        {
+            noSpamLogger.warn("Discarding replicated offsets from {} for unknown shard {}@{} of keyspace {} at epoch {}",
+                              onHost, range, sinceEpoch, keyspace, metadata.epoch);
+        }
     }
 
     // TODO (expected): get rid of once V1 is no longer supported
@@ -496,39 +521,53 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         }
     }
 
-
-    public boolean startWriting(Mutation mutation)
+    public final class TrackedWrite
     {
-        Preconditions.checkArgument(!mutation.id().isNone());
-        // resolve the shard first - might trigger a blocking network call
-        Shard shard = getOrCreateShardForMutation(mutation);
-        boolean started;
-        shardLock.readLock().lock();
-        try
+        private final Shard shard;
+        private final Mutation mutation;
+
+        private TrackedWrite(Shard shard, Mutation mutation)
         {
-            started = shard.startWriting(mutation);
-        }
-        finally
-        {
-            shardLock.readLock().unlock();
+            this.shard = shard;
+            this.mutation = mutation;
         }
 
-        // we've already received this mutation, so we reject the write. There may still be reconciliation
-        // listening for it though, so notify them that it's received
-        // called outside of lock to prevent deadlocks
-        if (!started)
-            incomingMutations.invokeListeners(mutation.id());
-        return started;
+        public boolean start()
+        {
+            return startWriting(shard, mutation);
+        }
+
+        public void finish()
+        {
+            finishWriting(shard, mutation);
+        }
     }
 
     /**
-     * Register a mutation being replayed from the journal, tolerating a shard that is no longer present.
+     * Resolve the shard owning the mutation's coordinator log. Must be called before the mutation is written
+     * to the mutation journal, so that mutations of unknown coordinator logs never make it there.
+     *
+     * @throws UnknownShardException if the coordinator log is not known locally
+     */
+    @Nonnull
+    public TrackedWrite prepareWrite(Mutation mutation)
+    {
+        Preconditions.checkArgument(!mutation.id().isNone());
+        CoordinatorLogId logId = mutation.id().asLogId();
+
+        Shard shard = getShardNullable(logId);
+        if (null == shard)
+            throw new UnknownShardException(format("Could not find shard for coordinator log %s in keyspace %s", logId, mutation.getKeyspaceName()));
+        return new TrackedWrite(shard, mutation);
+    }
+
+    /**
+     * Resolve the shard owning the coordinator log of a mutation being replayed from the journal, tolerating a shard
+     * that is no longer present.
      * <p>
-     * Unlike {@link #startWriting}, this never creates shards. {@link KeyspaceShards#make} asserts the keyspace is
-     * still tracked or migrating, which is false once a keyspace has been altered back to untracked — and that flip
-     * is instant, so unflushed journal records are routinely replayed into exactly that state on restart. Creating
-     * shards for a keyspace that is no longer tracked would also resurrect tracking state the operator has just turned
-     * off.
+     * Unlike {@link #prepareWrite}, this tolerates an unknown coordinator log rather than throwing. Altering a keyspace
+     * back to untracked is instant, so unflushed journal records are routinely replayed on restart for keyspaces
+     * that are no longer tracked, and whose shards may no longer be present.
      * <p>
      * A replayed record was already registered with its shard when it was originally coordinated. The owning shard is
      * determined by the record's log id, not its token: a range has one shard per topology generation, and the latest
@@ -540,36 +579,66 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
      *  replay of mutations with unidentified logs; if a log doesn't currenltly exist, but used to exist,
      *  we should be able to confirm so.
      *
-     * @return true if the record was registered with the shard owning its log, false if the log is unknown
+     * @return the write to register the record with the shard owning its log, or null if the log is unknown
      */
-    public boolean startWritingForReplay(Mutation mutation)
+    @Nullable
+    public TrackedWrite prepareReplay(Mutation mutation)
     {
+        Preconditions.checkArgument(!mutation.id().isNone());
+        Shard shard = getShardNullable(mutation.id().asLogId());
+        if (null == shard)
+        {
+            noSpamLogger.warn("Replaying journal record for {} with unknown log {}; applying without registration",
+                              mutation.getKeyspaceName(), mutation.id().asLogId());
+            return null;
+        }
+        return new TrackedWrite(shard, mutation);
+    }
+
+    @VisibleForTesting
+    public boolean startWriting(Mutation mutation)
+    {
+        return prepareWrite(mutation).start();
+    }
+
+    private boolean startWriting(Shard shard, Mutation mutation)
+    {
+        boolean started;
+
         shardLock.readLock().lock();
         try
         {
-            Preconditions.checkArgument(!mutation.id().isNone());
-            Shard owner = getShardNullable(mutation.id().asLogId());
-            if (owner == null)
-            {
-                noSpamLogger.warn("Replaying journal record for {} with unknown log {}; applying without registration",
-                                  mutation.getKeyspaceName(), mutation.id().asLogId());
-                return false;
-            }
-            return owner.startWriting(mutation);
+            started = shard.startWriting(mutation);
         }
         finally
         {
             shardLock.readLock().unlock();
         }
+
+        /*
+         * We've already received this mutation, so we reject the write.
+         * There may still be reconciliation listening for it , so notify
+         * them that it's received called outside of lock to prevent deadlocks.
+         */
+        if (!started)
+            incomingMutations.invokeListeners(mutation.id());
+
+        return started;
     }
 
+    @VisibleForTesting
     public void finishWriting(Mutation mutation)
     {
         Preconditions.checkArgument(!mutation.id().isNone());
+        finishWriting(getShard(mutation.id().asLogId()), mutation);
+    }
+
+    private void finishWriting(Shard shard, Mutation mutation)
+    {
         shardLock.readLock().lock();
         try
         {
-            getShard(mutation.id().asLogId()).finishWriting(mutation);
+            shard.finishWriting(mutation);
         }
         finally
         {
@@ -588,75 +657,6 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         if (null == shard)
             throw new IllegalStateException(format("Shard for log %s was not found in log2ShardMap", id.asLogId()));
         shard.completeLocalWrite(id);
-    }
-
-    /**
-     * Check the log-to-shard index first; if the log ID is locally unknown, query all peers for the shard metadata,
-     * then find or create the matching shard locally under the read lock.
-     * <p>
-     * The returned shard is safe to write to even if a topology change interleaves between this
-     * call and the subsequent write, because shard recreation carries existing shards forward rather
-     * than discarding them (see {@link KeyspaceShards#withNewShards}).
-     */
-    @Nonnull
-    private Shard getOrCreateShardForMutation(Mutation mutation)
-    {
-        CoordinatorLogId logId = mutation.id().asLogId();
-
-        Shard shard = getShardNullable(logId);
-        if (null != shard)
-            return shard;
-
-        ShardMetadata metadata = queryPeersForShardMetadata(logId, mutation.getKeyspaceName());
-
-        // with the right checks upstream this should never happen, but if it does, we need to throw
-        if (!metadata.participants.contains(ClusterMetadata.current().myNodeId().id()))
-            throw new RuntimeException("Mutation belongs to a shard that this node doesn't participate in");
-
-        shardLock.readLock().lock();
-        try
-        {
-            return getOrCreateShard(metadata.keyspace, metadata.sinceEpoch, metadata.range, metadata.participants);
-        }
-        finally
-        {
-            shardLock.readLock().unlock();
-        }
-    }
-
-    /**
-     * When we see a new coordinator log id for the first time, we may not know what shard to place it into.
-     * Queries all peers for the shard metadata, finds or creates the matching shard locally, and returns it.
-     * Throws if resolution fails entirely.
-     */
-    private ShardMetadata queryPeersForShardMetadata(CoordinatorLogId logId, String keyspace)
-    {
-        // Collect peers: current replicas for the keyspace + the log's originating host.
-        Set<InetAddressAndPort> peers = new HashSet<>();
-        shardLock.readLock().lock();
-        try
-        {
-            KeyspaceShards shards = keyspaceShards.get(keyspace);
-            if (shards != null)
-                shards.forEachShard(s -> peers.addAll(s.remoteReplicas()));
-        }
-        finally
-        {
-            shardLock.readLock().unlock();
-        }
-
-        InetAddressAndPort hostOfOrigin = ClusterMetadata.current().directory.endpoint(new NodeId(logId.hostId));
-        if (hostOfOrigin != null)
-            peers.add(hostOfOrigin);
-
-        peers.remove(FBUtilities.getBroadcastAddressAndPort());
-
-        AsyncPromise<ShardMetadata> promise = ShardMetadataRequest.queryPeers(logId, peers);
-        promise.awaitUninterruptibly(DatabaseDescriptor.getWriteRpcTimeout(TimeUnit.MILLISECONDS), TimeUnit.MILLISECONDS);
-        ShardMetadata metadata = promise.getNow();
-        if (metadata == null)
-            throw new RuntimeException(String.format("Could not resolve shard metadata for log %s in keyspace %s", logId, keyspace));
-        return metadata;
     }
 
     /**
@@ -979,13 +979,6 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         return log2ShardMap.get(logId);
     }
 
-    @Nullable
-    ShardMetadata getShardMetadata(CoordinatorLogId logId)
-    {
-        Shard shard = getShardNullable(logId);
-        return shard != null ? new ShardMetadata(shard.keyspace, shard.sinceEpoch, shard.range, shard.participants) : null;
-    }
-
     /**
      * @return participants for an existing log id
      */
@@ -1036,35 +1029,6 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         finally
         {
             shardLock.readLock().unlock();
-        }
-    }
-
-    /**
-     * Find an existing shard matching the response's (epoch, range), or create a new one from the response metadata.
-     * TODO (expected): validate if this should be called with a shard lock everywhere it's called
-     */
-    @Nonnull
-    private Shard getOrCreateShard(
-        String keyspace, long sinceEpoch, Range<Token> range, Participants participants)
-    {
-        int localNodeId = ClusterMetadata.current().myNodeId().id();
-
-        if (!participants.contains(localNodeId))
-            throw new IllegalArgumentException("Attempted to create a shard that this node doesn't participate in");
-
-        // unlikely, but possible to race here, hence the CAS loop
-        while (true)
-        {
-            KeyspaceShards current = getShards(keyspace);
-            Shard shard = current.get(range, sinceEpoch);
-            if (shard != null)
-                return shard;
-            shard = new Shard(localNodeId, keyspace, sinceEpoch, range, participants, this::nextLogId, this::onNewLog);
-            KeyspaceShards updated = current.withNewShard(shard);
-            if (keyspaceShards.replace(keyspace, current, updated))
-                return shard;
-            // clean up log2ShardMap if CAS failed
-            shard.forEachLog(this::onDroppedLog);
         }
     }
 
@@ -1560,11 +1524,6 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             KeyspaceShards keyspaceShards = new KeyspaceShards(keyspace.name, ShardIntervalBTree.fromSorted(newShards));
             keyspaceShards.persistToSystemTables();
             return keyspaceShards;
-        }
-
-        KeyspaceShards withNewShard(Shard shard)
-        {
-            return new KeyspaceShards(keyspace, shards.with(shard));
         }
 
         void reportAllLogsToCallback()

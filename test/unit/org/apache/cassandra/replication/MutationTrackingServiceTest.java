@@ -275,7 +275,7 @@ public class MutationTrackingServiceTest
         Offsets.Immutable offsets = new Offsets.Immutable(logId, new int[]{ 1, 1 });
         Range<Token> range = range("a", "z");
 
-        service.updateReplicatedOffsets(dropped, 1L, range, new Participants(List.of(1)), Collections.singletonList(offsets), true, REMOTE);
+        service.updateReplicatedOffsets(dropped, 1L, range, Collections.singletonList(offsets), true, REMOTE);
 
         assertNull(MutationTrackingService.TestAccess.getKeyspaceShards(service, dropped));
         assertEquals(0, MutationTrackingService.TestAccess.countLogsFor(service, dropped));

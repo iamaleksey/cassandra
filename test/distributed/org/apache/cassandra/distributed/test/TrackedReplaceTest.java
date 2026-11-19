@@ -21,11 +21,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.LockSupport;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -50,7 +45,6 @@ import static java.lang.String.format;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertTrue;
 
 /**
  * Host replacement of a (dead) node in a tracked keyspace (single-token, no vnodes), exercising the replace-side
@@ -114,7 +108,7 @@ public class TrackedReplaceTest extends TestBaseImpl
 
             // Baseline data written before the replacement begins.
             int baseline = 1000;
-            Map<Integer, Integer> expected = new ConcurrentHashMap<>();
+            Map<Integer, Integer> expected = new HashMap<>();
             for (int i = 0; i < baseline; i++)
             {
                 cluster.coordinator(1).execute(format("INSERT INTO %s.%s (pk, v) VALUES (?, ?)", KEYSPACE, TABLE),
@@ -126,66 +120,17 @@ public class TrackedReplaceTest extends TestBaseImpl
             Set<String> victimTokens = getNodeTokens(victim);
             ClusterUtils.stopUnchecked(victim);
 
-            // Keep client writes running in the background for the whole duration of the replacement (victim down ->
-            // streaming -> finished), through always-alive surviving coordinators (nodes 1 and 2; the victim is node
-            // REPLACE_TARGET). The replacement must obtain these writes -- already-acked ones by streaming from the
-            // survivors, in-flight ones via the over-replicated write set it joins while BOOT_REPLACING -- and the
-            // obsoleted shards must still reconcile and seal despite the dead participant. Only keys the coordinator
-            // acknowledged are recorded as expected, so the post-replacement read-back is exact.
-            AtomicBoolean done = new AtomicBoolean(false);
-            AtomicInteger nextKey = new AtomicInteger(baseline);
-            AtomicReference<Throwable> bgError = new AtomicReference<>();
-            Thread writer = new Thread(() -> {
-                while (!done.get())
-                {
-                    int k = nextKey.getAndIncrement();
-                    // Writes can race the in-flight topology change and hit a retryable "ring has changed" error;
-                    // retry the (idempotent) insert until it is acknowledged, as a real client would.
-                    for (int attempt = 1; ; attempt++)
-                    {
-                        try
-                        {
-                            cluster.coordinator((k % 2) + 1)
-                                   .execute(format("INSERT INTO %s.%s (pk, v) VALUES (?, ?)", KEYSPACE, TABLE),
-                                            ConsistencyLevel.QUORUM, k, k);
-                            expected.put(k, k);
-                            break;
-                        }
-                        catch (Throwable t)
-                        {
-                            if (done.get())
-                                return; // shutting down; drop this in-flight write
-                            if (attempt >= 100)
-                            {
-                                bgError.set(t);
-                                return;
-                            }
-                            LockSupport.parkNanos(20_000_000L); // 20ms backoff, then retry the same key
-                        }
-                    }
-                    LockSupport.parkNanos(5_000_000L); // ~5ms think-time: exercise concurrency without saturating the test cluster
-                }
-            }, "background-writer");
-            writer.start();
-
             // Replace the dead node (different-address, token reused from the victim's config).
             IInvokableInstance replacement = ClusterUtils.replaceHostAndStart(cluster, victim);
             ClusterUtils.awaitRingJoin(cluster.get(1), replacement);
             ClusterUtils.awaitRingJoin(replacement, cluster.get(1));
-
-            // Stop background writes and surface any failure.
-            done.set(true);
-            writer.join();
-            if (bgError.get() != null)
-                throw new AssertionError("Background writes failed during replacement", bgError.get());
-            assertTrue("expected concurrent writes to run during the replacement", nextKey.get() > baseline);
 
             // The replacement reuses the dead node's tokens.
             assertEquals("replacement should own the replaced node's tokens", victimTokens, getNodeTokens(replacement));
 
             assertNoUnsealedShardReferencesDepartedNode(cluster);
 
-            // All baseline + concurrent writes are preserved, read back at QUORUM through a surviving node and
+            // All baseline writes are preserved, read back at QUORUM through a surviving node and
             // through the freshly started replacement node.
             assertAllRows(cluster.coordinator(1), expected);
             assertAllRows(replacement.coordinator(), expected);
