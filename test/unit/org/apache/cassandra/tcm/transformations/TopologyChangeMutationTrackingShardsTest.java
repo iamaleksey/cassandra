@@ -41,8 +41,8 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.replication.MutationJournal;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
-import org.apache.cassandra.replication.MutationTrackingShards.ShardValue.State;
 import org.apache.cassandra.replication.MutationTrackingShardsTest;
+import org.apache.cassandra.replication.ShardState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
@@ -196,7 +196,7 @@ public class TopologyChangeMutationTrackingShardsTest
         schemaChange("ALTER KEYSPACE " + ks + " WITH replication_type = 'untracked'");
         ClusterMetadata metadata = ClusterMetadata.current();
         Map<ShardKey, ShardValue> retained = shards(metadata, ks);
-        assertTrue(retained.values().stream().allMatch(shard -> shard.state == State.DISABLED));
+        assertTrue(retained.values().stream().allMatch(shard -> shard.state == ShardState.DISABLED));
 
         NodeId joining = register(local.datacenter);
         metadata = commit(prepareJoin(joining, 1_750_000_000_000_000_000L));
@@ -839,7 +839,7 @@ public class TopologyChangeMutationTrackingShardsTest
 
         Set<ShardKey> markedSealing = new HashSet<>();
         prior.forEach((key, value) -> {
-            if (value.state == State.ACTIVE && current.get(key).state == State.SEALING)
+            if (value.state == ShardState.ACTIVE && current.get(key).state == ShardState.SEALING)
                 markedSealing.add(key);
         });
         assertEquals("markedSealingAt() should return exactly the shards marked SEALING by the step",
@@ -883,7 +883,7 @@ public class TopologyChangeMutationTrackingShardsTest
             {
                 added.add(key);
                 assertEquals("new shard " + key + " should be created at " + epoch, epoch.getEpoch(), key.sinceEpoch);
-                assertEquals("new shard " + key + " should start out ACTIVE", State.ACTIVE, value.state);
+                assertEquals("new shard " + key + " should start out ACTIVE", ShardState.ACTIVE, value.state);
                 assertEquals("new shard " + key + " should have no sealing epoch", ShardValue.UNSET, value.sealingEpoch);
                 assertEquals("new shard " + key + " should have no sealed epoch", ShardValue.UNSET, value.sealedEpoch);
             }
@@ -894,10 +894,10 @@ public class TopologyChangeMutationTrackingShardsTest
             assertNotNull("shard " + key + " should be carried forward", carried);
             assertEquals("shard " + key + " should keep its participants", value.participants, carried.participants);
 
-            boolean obsoleted = value.state == State.ACTIVE && added.stream().anyMatch(k -> k.range.intersects(key.range));
+            boolean obsoleted = value.state == ShardState.ACTIVE && added.stream().anyMatch(k -> k.range.intersects(key.range));
             if (obsoleted)
             {
-                assertEquals("shard " + key + " should be marked SEALING", State.SEALING, carried.state);
+                assertEquals("shard " + key + " should be marked SEALING", ShardState.SEALING, carried.state);
                 assertEquals("shard " + key + " should be marked SEALING at " + epoch, epoch.getEpoch(), carried.sealingEpoch);
                 assertEquals("shard " + key + " should have no sealed epoch", ShardValue.UNSET, carried.sealedEpoch);
             }
@@ -930,8 +930,8 @@ public class TopologyChangeMutationTrackingShardsTest
         });
 
         shards.forEach((key, value) -> {
-            assertEquals("unexpected state of shard " + key, latestKeys.contains(key), value.state == State.ACTIVE);
-            if (value.state == State.ACTIVE || value.state == State.DISABLED)
+            assertEquals("unexpected state of shard " + key, latestKeys.contains(key), value.state == ShardState.ACTIVE);
+            if (value.state == ShardState.ACTIVE || value.state == ShardState.DISABLED)
             {
                 assertEquals(value.state + " shard " + key + " should have no sealing epoch", ShardValue.UNSET, value.sealingEpoch);
                 assertEquals(value.state + " shard " + key + " should have no sealed epoch", ShardValue.UNSET, value.sealedEpoch);
@@ -939,7 +939,7 @@ public class TopologyChangeMutationTrackingShardsTest
             else
             {
                 assertTrue("shard " + key + " should have been marked SEALING after creation", value.sealingEpoch > key.sinceEpoch);
-                if (value.state == State.SEALING)
+                if (value.state == ShardState.SEALING)
                     assertEquals("SEALING shard " + key + " should have no sealed epoch", ShardValue.UNSET, value.sealedEpoch);
                 else
                     assertTrue("shard " + key + " should have been SEALED after being marked SEALING", value.sealedEpoch > value.sealingEpoch);

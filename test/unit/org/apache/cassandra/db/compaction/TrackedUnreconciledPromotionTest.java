@@ -610,11 +610,10 @@ public class TrackedUnreconciledPromotionTest
     }
 
     /**
-     * The log to shard index has to survive the keyspace leaving mutation tracking.
-     * {@code MutationTrackingService.onNewClusterMetadata} empties it and depends on each arm of
-     * {@code applyUpdatedMetadata} to announce the logs of the shards it keeps. The arm that carries a rolled back
-     * keyspace forward did not, which left the shards reachable by token and unreachable by log id, so
-     * {@link MutationTrackingService#isDurablyReconciled} threw instead of answering.
+     * The log to shard index has to survive the keyspace leaving mutation tracking: the keyspace's shards are
+     * retained (DISABLED) in cluster metadata, and {@code MutationTrackingService.onNewClusterMetadata} must keep
+     * them reachable by log id, otherwise {@link MutationTrackingService#isDurablyReconciled} throws instead of
+     * answering.
      */
     @Test
     public void logIdsStillResolveAfterLeavingTracking()

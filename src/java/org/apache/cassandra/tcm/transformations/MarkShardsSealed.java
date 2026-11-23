@@ -33,6 +33,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
+import org.apache.cassandra.replication.ShardState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
@@ -72,7 +73,7 @@ public class MarkShardsSealed implements Transformation
             for (ShardKey key : entry.getValue())
             {
                 ShardValue value = current.get(key);
-                if (value != null && value.state == ShardValue.State.ACTIVE)
+                if (value != null && value.state == ShardState.ACTIVE)
                     return new Rejected(INVALID, String.format("Can not mark shard %s of keyspace %s SEALED as it is still ACTIVE", key, entry.getKey()));
             }
         }

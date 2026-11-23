@@ -194,7 +194,7 @@ public final class SystemKeyspace
     public static final String METADATA_LOG = "local_metadata_log";
     public static final String METADATA_SNAPSHOTS = "metadata_snapshots";
     public static final String HOST_LOG_ID = "host_log_id";
-    public static final String SHARDS = "shards";
+    @Deprecated public static final String SHARDS = "shards";
     public static final String COORDINATOR_LOGS = "coordinator_logs";
 
     /**
@@ -558,6 +558,7 @@ public final class SystemKeyspace
               + "PRIMARY KEY ((key)))")
               .build();
 
+    @Deprecated
     private static final TableMetadata Shards =
         parse(SHARDS,
               "mutation tracking shards",

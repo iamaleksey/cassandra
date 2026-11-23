@@ -42,7 +42,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.replication.MutationJournal;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
-import org.apache.cassandra.replication.MutationTrackingShards.ShardValue.State;
+import org.apache.cassandra.replication.ShardState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
@@ -104,7 +104,7 @@ public class MarkShardsSealedTest
     {
         ClusterMetadata before = startJoin();
         Map<ShardKey, ShardValue> prior = shards(before);
-        Set<ShardKey> sealing = keysIn(prior, State.SEALING);
+        Set<ShardKey> sealing = keysIn(prior, ShardState.SEALING);
         assertFalse(sealing.isEmpty());
 
         ClusterMetadata after = commit(new MarkShardsSealed(ImmutableMap.of(ks, sealing)));
@@ -115,7 +115,7 @@ public class MarkShardsSealedTest
             ShardValue sealed = current.get(key);
             if (sealing.contains(key))
             {
-                assertEquals(State.SEALED, sealed.state);
+                assertEquals(ShardState.SEALED, sealed.state);
                 assertEquals("sealing epoch should be retained", value.sealingEpoch, sealed.sealingEpoch);
                 assertEquals("sealed epoch should be the epoch of the transformation", after.epoch.getEpoch(), sealed.sealedEpoch);
                 assertEquals(value.participants, sealed.participants);
@@ -129,7 +129,7 @@ public class MarkShardsSealedTest
         assertTrue(MetadataKeys.diffKeys(before, after).contains(MetadataKeys.MUTATION_TRACKING_SHARDS));
         assertEquals(after.epoch, after.mutationTrackingShards.lastModified);
         for (ShardValue value : current.values())
-            if (value.state == State.SEALED)
+            if (value.state == ShardState.SEALED)
                 assertTrue(after.mutationTrackingShards.markedSealingAt(Epoch.create(value.sealingEpoch)).isEmpty());
     }
 
@@ -137,7 +137,7 @@ public class MarkShardsSealedTest
     public void isIdempotent() throws Exception
     {
         ClusterMetadata before = startJoin();
-        MarkShardsSealed mark = new MarkShardsSealed(ImmutableMap.of(ks, keysIn(shards(before), State.SEALING)));
+        MarkShardsSealed mark = new MarkShardsSealed(ImmutableMap.of(ks, keysIn(shards(before), ShardState.SEALING)));
 
         ClusterMetadata first = commit(mark);
         Transformation.Result second = mark.execute(first);
@@ -150,8 +150,8 @@ public class MarkShardsSealedTest
     {
         ClusterMetadata before = startJoin();
         Map<ShardKey, ShardValue> shards = shards(before);
-        Set<ShardKey> keys = new HashSet<>(keysIn(shards, State.SEALING));
-        keys.add(keysIn(shards, State.ACTIVE).iterator().next());
+        Set<ShardKey> keys = new HashSet<>(keysIn(shards, ShardState.SEALING));
+        keys.add(keysIn(shards, ShardState.ACTIVE).iterator().next());
 
         Transformation.Result result = new MarkShardsSealed(ImmutableMap.of(ks, keys)).execute(before);
         assertFalse(result.isSuccess());
@@ -173,7 +173,7 @@ public class MarkShardsSealedTest
     public void untrackingKeyspaceOnlyDisablesActiveShards() throws Exception
     {
         ClusterMetadata cancelled = cancelledJoin();
-        Set<ShardKey> sealing = keysIn(shards(cancelled), State.SEALING);
+        Set<ShardKey> sealing = keysIn(shards(cancelled), ShardState.SEALING);
         ShardKey toSeal = sealing.iterator().next();
         ClusterMetadata before = commit(new MarkShardsSealed(ImmutableMap.of(ks, ImmutableSet.of(toSeal))));
         Map<ShardKey, ShardValue> prior = shards(before);
@@ -182,11 +182,11 @@ public class MarkShardsSealedTest
         Map<ShardKey, ShardValue> current = shards(after);
 
         assertEquals(prior.keySet(), current.keySet());
-        assertEquals(State.SEALED, current.get(toSeal).state);
+        assertEquals(ShardState.SEALED, current.get(toSeal).state);
         prior.forEach((key, value) -> {
-            if (value.state == State.ACTIVE)
+            if (value.state == ShardState.ACTIVE)
             {
-                assertEquals(State.DISABLED, current.get(key).state);
+                assertEquals(ShardState.DISABLED, current.get(key).state);
                 assertEquals(value.participants, current.get(key).participants);
             }
             else
@@ -201,7 +201,7 @@ public class MarkShardsSealedTest
     {
         cancelledJoin();
         ClusterMetadata untracked = schemaChangeAndGet("ALTER KEYSPACE " + ks + " WITH replication_type = 'untracked'");
-        Set<ShardKey> disabled = keysIn(shards(untracked), State.DISABLED);
+        Set<ShardKey> disabled = keysIn(shards(untracked), ShardState.DISABLED);
         assertFalse(disabled.isEmpty());
 
         Transformation.Result result = new MarkShardsSealed(ImmutableMap.of(ks, disabled)).execute(untracked);
@@ -213,7 +213,7 @@ public class MarkShardsSealedTest
     public void serializationRoundTrip() throws Exception
     {
         ClusterMetadata before = startJoin();
-        MarkShardsSealed mark = new MarkShardsSealed(ImmutableMap.of(ks, keysIn(shards(before), State.SEALING),
+        MarkShardsSealed mark = new MarkShardsSealed(ImmutableMap.of(ks, keysIn(shards(before), ShardState.SEALING),
                                                                      "other_ks", ImmutableSet.of(new ShardKey(new Range<>(token(0), token(Long.MIN_VALUE)), 7))));
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
@@ -266,7 +266,7 @@ public class MarkShardsSealedTest
         return shards;
     }
 
-    private static Set<ShardKey> keysIn(Map<ShardKey, ShardValue> shards, State state)
+    private static Set<ShardKey> keysIn(Map<ShardKey, ShardValue> shards, ShardState state)
     {
         Set<ShardKey> keys = new HashSet<>();
         shards.forEach((key, value) -> {

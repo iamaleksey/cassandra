@@ -32,9 +32,9 @@ import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
 import org.apache.cassandra.tcm.Epoch;
 
-import static org.apache.cassandra.replication.MutationTrackingShards.ShardValue.State.DISABLED;
-import static org.apache.cassandra.replication.MutationTrackingShards.ShardValue.State.SEALED;
-import static org.apache.cassandra.replication.MutationTrackingShards.ShardValue.State.SEALING;
+import static org.apache.cassandra.replication.ShardState.DISABLED;
+import static org.apache.cassandra.replication.ShardState.SEALED;
+import static org.apache.cassandra.replication.ShardState.SEALING;
 import static org.junit.Assert.assertEquals;
 
 /**

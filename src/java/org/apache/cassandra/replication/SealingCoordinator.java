@@ -382,10 +382,10 @@ public final class SealingCoordinator
     private static void seal(ClusterMetadata metadata, Epoch markedSealingAt, @Nullable NodeId withoutNode)
     {
         Set<ShardMetadata> shards = metadata.mutationTrackingShards.markedSealingAt(markedSealingAt);
-        awaitEpoch(shards, withoutNode, metadata.epoch); // wait for all involved replicas to catch up to the relevant TCM epoch
-        drain(shards, withoutNode);                      // drain in-flight local writes
-        reconcile(shards, withoutNode);                  // wait for logs to reconcile
-        complete(shards);                                // SEALING -> SEALED for each Shard
+        awaitEpoch(shards, withoutNode, markedSealingAt); // wait for all involved replicas to mirror the shards marked SEALING
+        drain(shards, withoutNode);                       // drain in-flight local writes
+        reconcile(shards, withoutNode);                   // wait for logs to reconcile
+        complete(shards);                                 // SEALING -> SEALED for each Shard
     }
 
     /**
@@ -699,7 +699,7 @@ public final class SealingCoordinator
         public static final IVerbHandler<Request> verbHandler = message -> {
             MutationTrackingService.ensureEnabled();
             Request request = message.payload;
-            boolean applied = MutationTrackingService.instance().hasAppliedEpoch(request.epoch);
+            boolean applied = MutationTrackingService.instance().hasAppliedShards(request.epoch);
             MessagingService.instance().send(message.responseWith(new Response(applied)), message.from());
             ClusterMetadata metadata = ClusterMetadata.current();
             if (!applied && metadata.epoch.isBefore(request.epoch))

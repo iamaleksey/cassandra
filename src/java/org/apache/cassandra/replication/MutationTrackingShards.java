@@ -102,33 +102,9 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
 
     public static final class ShardValue
     {
-        public enum State
-        {
-            ACTIVE(0), DISABLED(1), SEALING(2), SEALED(4);
-
-            public final int id;
-
-            State(int id)
-            {
-                this.id = id;
-            }
-
-            public static State fromId(int id)
-            {
-                switch (id)
-                {
-                    case 0: return ACTIVE;
-                    case 1: return DISABLED;
-                    case 2: return SEALING;
-                    case 4: return SEALED;
-                    default: throw new IllegalArgumentException("Unknown shard state id " + id);
-                }
-            }
-        }
-
         public static final long UNSET = 0;
 
-        public final State state;
+        public final ShardState state;
         /** The epoch at which the shard transitioned to SEALING */
         public final long sealingEpoch;
         public final long sealedEpoch;
@@ -136,10 +112,10 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
 
         ShardValue(Participants participants)
         {
-            this(State.ACTIVE, UNSET, UNSET, participants);
+            this(ShardState.ACTIVE, UNSET, UNSET, participants);
         }
 
-        ShardValue(State state, long sealingEpoch, long sealedEpoch, Participants participants)
+        ShardValue(ShardState state, long sealingEpoch, long sealedEpoch, Participants participants)
         {
             this.state = state;
             this.sealingEpoch = sealingEpoch;
@@ -149,17 +125,17 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
 
         ShardValue asDisabled()
         {
-            return new ShardValue(State.DISABLED, UNSET, UNSET, participants);
+            return new ShardValue(ShardState.DISABLED, UNSET, UNSET, participants);
         }
 
         ShardValue asSealing(long sealingEpoch)
         {
-            return new ShardValue(State.SEALING, sealingEpoch, UNSET, participants);
+            return new ShardValue(ShardState.SEALING, sealingEpoch, UNSET, participants);
         }
 
         ShardValue asSealed(long sealedEpoch)
         {
-            return new ShardValue(State.SEALED, sealingEpoch, sealedEpoch, participants);
+            return new ShardValue(ShardState.SEALED, sealingEpoch, sealedEpoch, participants);
         }
 
         @Override
@@ -235,7 +211,7 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
             return this;
 
         TreeMap<ShardKey, ShardValue> shards = new TreeMap<>(KEY_COMPARATOR);
-        current.forEach((key, value) -> shards.put(key, value.state == ShardValue.State.ACTIVE ? value.asDisabled() : value));
+        current.forEach((key, value) -> shards.put(key, value.state == ShardState.ACTIVE ? value.asDisabled() : value));
         if (shards.equals(current))
             return this;
 
@@ -299,7 +275,7 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
                 ShardKey key = shard.getKey();
                 ShardValue value = shard.getValue();
 
-                if (value.state == ShardValue.State.ACTIVE
+                if (value.state == ShardState.ACTIVE
                     && key.sinceEpoch < epoch.getEpoch()
                     && any(newShardKeys, k -> k.range.intersects(key.range)))
                     shards.put(key, value.asSealing(epoch.getEpoch()));
@@ -324,7 +300,7 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
         Set<ShardMetadata> sealing = new HashSet<>();
         keyspaces.forEach((keyspace, shards) -> {
             shards.forEach((key, value) -> {
-                if (value.state == ShardValue.State.SEALING && value.sealingEpoch == epoch.getEpoch())
+                if (value.state == ShardState.SEALING && value.sealingEpoch == epoch.getEpoch())
                     sealing.add(new ShardMetadata(keyspace, key.sinceEpoch, key.range, value.participants));
             });
         });
@@ -349,10 +325,10 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
             for (ShardKey key : entry.getValue())
             {
                 ShardValue value = current.get(key);
-                if (value == null || value.state == ShardValue.State.SEALED || value.state == ShardValue.State.DISABLED)
+                if (value == null || value.state == ShardState.SEALED || value.state == ShardState.DISABLED)
                     continue;
 
-                checkState(value.state == ShardValue.State.SEALING, "Shard %s of keyspace %s cannot be SEALED from %s", key, keyspace, value.state);
+                checkState(value.state == ShardState.SEALING, "Shard %s of keyspace %s cannot be SEALED from %s", key, keyspace, value.state);
                 if (shards == null)
                 {
                     shards = new TreeMap<>(KEY_COMPARATOR);
@@ -449,7 +425,7 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
                     Range<Token> range = new Range<>(Token.metadataSerializer.deserialize(in, partitioner, version),
                                                      Token.metadataSerializer.deserialize(in, partitioner, version));
                     long sinceEpoch = in.readVInt();
-                    ShardValue.State state = ShardValue.State.fromId(in.readByte());
+                    ShardState state = ShardState.fromId(in.readByte());
                     long sealingEpoch = in.readUnsignedVInt();
                     long sealedEpoch = in.readUnsignedVInt();
                     Participants participants = Participants.serializer.deserialize(in);

@@ -454,7 +454,7 @@ public class PendingLocalTransfer
 
     /**
      * Pending transfers should be within a single shard, which are aligned to natural ranges.
-     * See ({@link MutationTrackingService.KeyspaceShards#make}).
+     * See ({@link MutationTrackingShards#withKeyspace}).
      */
     private static Range<Token> shardRange(String keyspace, Collection<SSTableReader> sstables)
     {

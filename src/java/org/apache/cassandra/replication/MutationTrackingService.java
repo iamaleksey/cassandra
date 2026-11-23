@@ -32,12 +32,14 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 
 import org.agrona.collections.IntArrayList;
@@ -62,6 +64,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.UnknownShardException;
 import org.apache.cassandra.gms.FailureDetector;
@@ -73,7 +76,8 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.repair.SyncTask;
 import org.apache.cassandra.repair.SyncTasks;
-import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
+import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
@@ -85,7 +89,6 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.tcm.membership.NodeId;
-import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -175,14 +178,13 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
     private final TrackedLocalReads localReads = new TrackedLocalReads();
 
     // TODO (consider): move these two out and refactor to remove unnecessary CHMs, and probably shardLock
-    private volatile ConcurrentHashMap<String, KeyspaceShards> keyspaceShards = new ConcurrentHashMap<>();
-    private volatile ConcurrentHashMap<CoordinatorLogId, Shard> log2ShardMap = new ConcurrentHashMap<>();
+    private volatile ImmutableMap<String, KeyspaceShards> keyspaceShards = ImmutableMap.of();
+    private final ConcurrentHashMap<CoordinatorLogId, Shard> log2ShardMap = new ConcurrentHashMap<>();
     private final ChangeListener tcmListener;
 
-    // The highest TCM epoch successfully processed by onNewClusterMetadata, whether or not it required a shard update.
-    // Updates with next.epoch <= this value are skipped. Protects against state going
-    // backwards in time when events are delivered out of order
-    private volatile Epoch lastAppliedEpoch = Epoch.EMPTY;
+    // The latest shards successfully mirrored by onNewClusterMetadata; updates with shards last modified
+    // at or before lastAppliedShards.lastModified are skipped
+    private volatile MutationTrackingShards lastAppliedShards = MutationTrackingShards.EMPTY;
 
     // prevents a race between topology changes (shard recreation) and coordinator log creation.
     //
@@ -223,7 +225,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             @Override
             public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
             {
-                onNewClusterMetadata(prev, next);
+                onNewClusterMetadata(next);
             }
         };
     }
@@ -239,11 +241,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
         logger.info("Starting mutation tracking service. Previous host log id: {}", prevHostLogId);
 
-        if (metadata.myNodeId() != null)
-            for (KeyspaceShards ks : KeyspaceShards.loadFromSystemTables(metadata, this::nextLogId, this::onNewLog))
-                keyspaceShards.put(ks.keyspace, ks);
-
-        onNewClusterMetadata(null, metadata);
+        onNewClusterMetadata(metadata);
 
         if (!keyspaceShards.isEmpty())
         {
@@ -1107,75 +1105,69 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         }
     }
 
-    private synchronized void onNewClusterMetadata(@Nullable ClusterMetadata prev, ClusterMetadata next)
+    /**
+     * @return whether shards as of at least {@code epoch} have been reflected in MTS
+     */
+    boolean hasAppliedShards(Epoch epoch)
     {
-        if (logger.isTraceEnabled())
-            logger.trace("Processing cluster metadata change - epoch {} -> {}",
-                        prev != null ? prev.epoch : "none", next.epoch);
+        return lastAppliedShards.lastModified.isEqualOrAfter(epoch);
+    }
 
-        if (hasAppliedEpoch(next.epoch))
+    private synchronized void onNewClusterMetadata(ClusterMetadata next)
+    {
+        logger.trace("Processing cluster metadata change - shards last modified {} -> {}",
+                     lastAppliedShards.lastModified, next.mutationTrackingShards.lastModified);
+
+        if (!next.mutationTrackingShards.lastModified.isAfter(lastAppliedShards.lastModified))
             return;
 
-        shardLock.readLock().lock();
-        try
-        {
-            if (!shardUpdateNeeded(keyspaceShards, prev, next))
-            {
-                lastAppliedEpoch = next.epoch;
-                return;
-            }
-        }
-        finally
-        {
-            shardLock.readLock().unlock();
-        }
+        NodeId myNodeId = next.myNodeId();
+        if (myNodeId == null)
+            return;
+        int localNodeId = myNodeId.id();
 
+        /*
+         * Only local storage failures or invariant violations can throw here. The previous shards then stay published,
+         * and since lastAppliedShards isn't updated, mirroring is retried on the next epoch.
+         */
         shardLock.writeLock().lock();
-        ConcurrentHashMap<CoordinatorLogId, Shard> originalLog2ShardMap = log2ShardMap;
-        ConcurrentHashMap<String, KeyspaceShards> originalKeyspaceShards = keyspaceShards;
         try
         {
-            if (hasAppliedEpoch(next.epoch))
-                return;
+            Map<String, ? extends Map<ShardKey, ShardValue>> applied = lastAppliedShards.keyspaces;
+            Map<String, ? extends Map<ShardKey, ShardValue>> inTCM = next.mutationTrackingShards.keyspaces;
+            ImmutableMap.Builder<String, KeyspaceShards> builder = ImmutableMap.builderWithExpectedSize(inTCM.size());
 
-            if (!shardUpdateNeeded(keyspaceShards, prev, next))
-            {
-                lastAppliedEpoch = next.epoch;
-                return;
-            }
+            inTCM.forEach((keyspace, shards) -> {
+                // TODO (expected): Implement shard deletion for tracked -> untracked migration completion (CASSANDRA-20955)
+                if (isBeingDisabled(applied.get(keyspace), shards))
+                    evictSegmentReferences(keyspace);
 
-            originalLog2ShardMap = new ConcurrentHashMap<>(log2ShardMap);
-            keyspaceShards = applyUpdatedMetadata(keyspaceShards, prev, next, this::nextLogId, this::onNewLog, this::onDroppedLog);
+                KeyspaceShards existing = keyspaceShards.get(keyspace);
+                if (existing == null)
+                    builder.put(keyspace, KeyspaceShards.make(keyspace, shards, localNodeId, this::nextLogId, this::onNewLog));
+                else
+                    builder.put(keyspace, existing.update(shards, localNodeId, this::nextLogId, this::onNewLog, this::onDroppedLog));
+            });
+
+            // clean up all entries from log->shard index for keyspaces that have been dropped
+            keyspaceShards.forEach((keyspace, shards) -> {
+                if (!inTCM.containsKey(keyspace))
+                    shards.forEachShard(shard -> shard.forEachLog(this::onDroppedLog));
+            });
+
+            ImmutableMap<String, KeyspaceShards> updatedShards = builder.build();
 
             if (!config.background_reconciliation_enabled)
             {
-                Set<String> newKeyspaces = new HashSet<>(keyspaceShards.keySet());
-                newKeyspaces.removeAll(originalKeyspaceShards.keySet());
+                // for all new keyspaces, log them not being background-reconciled
+                Set<String> newKeyspaces = new HashSet<>(updatedShards.keySet());
+                newKeyspaces.removeAll(keyspaceShards.keySet());
                 if (!newKeyspaces.isEmpty())
                     logBackgroundReconciliationDisabledWarning(newKeyspaces);
             }
 
-            lastAppliedEpoch = next.epoch;
-        }
-        catch (Throwable t)
-        {
-            // TODO (required): when anything throws, we can get into an unfortunate
-            //  broken state; what are we even supposed to do / can do if a failure
-            //  happens, and, as a result of that, some shards aren't created?
-            //  writes will not work, reads will not properly work;
-            //  lastAppliedEpoch will also be unreliable, if subsequently updated
-            //  from one of `if (!shardUpdateNeeded())` branches
-
-            // TODO (required): carefully review the rollback logic
-            //  this use of concurrent maps is unorthodox,
-            //  and I don't think we always grab the shardLock to read them
-            //  (and we shouldn't *have to*, normally)
-            //  also, onNewLog()/onDroppedLog() modify the map in-place,
-            //  so really this is a bit of mess; but only if applyUpdatedMetadata() throws,
-            //  which it shouldn't, so we can address this later
-            log2ShardMap = originalLog2ShardMap;
-            keyspaceShards = originalKeyspaceShards;
-            throw t;
+            keyspaceShards = updatedShards;
+            lastAppliedShards = next.mutationTrackingShards;
         }
         finally
         {
@@ -1183,95 +1175,21 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         }
     }
 
-    boolean hasAppliedEpoch(Epoch epoch)
+    private static boolean isBeingDisabled(@Nullable Map<ShardKey, ShardValue> before, Map<ShardKey, ShardValue> after)
     {
-        return lastAppliedEpoch.isEqualOrAfter(epoch);
-    }
+        if (before == null)
+            return false;
 
-    private static boolean shardUpdateNeeded(Map<String, KeyspaceShards> current, @Nullable ClusterMetadata prev, ClusterMetadata next)
-    {
-        Preconditions.checkNotNull(next);
-
-        current = new HashMap<>(current);
-
-        Set<String> allKeyspaces = new HashSet<>();
-        allKeyspaces.addAll(current.keySet());
-        allKeyspaces.addAll(next.schema.getKeyspaces().names());
-        if (prev != null)
-            allKeyspaces.addAll(prev.schema.getKeyspaces().names());
-
-        for (String keyspace : allKeyspaces)
+        for (Map.Entry<ShardKey, ShardValue> entry : before.entrySet())
         {
-            KeyspaceShards.UpdateDecision decision = KeyspaceShards.UpdateDecision.decisionForTopologyChange(keyspace, prev, next, current.containsKey(keyspace));
-            if (decision != KeyspaceShards.UpdateDecision.NONE)
+            if (entry.getValue().state != ShardState.ACTIVE)
+                continue;
+
+            ShardValue value = after.get(entry.getKey());
+            if (value != null && value.state == ShardState.DISABLED)
                 return true;
         }
-
         return false;
-    }
-
-    private static ConcurrentHashMap<String, KeyspaceShards> applyUpdatedMetadata(Map<String, KeyspaceShards> keyspaceShardsMap, @Nullable ClusterMetadata prev, ClusterMetadata next, LongSupplier logIdProvider, BiConsumer<Shard, CoordinatorLog> onNewLog, BiConsumer<Shard, CoordinatorLog> onDroppedLog)
-    {
-        Preconditions.checkNotNull(next);
-
-        Map<String, KeyspaceShards> currentShards = new HashMap<>(keyspaceShardsMap);
-        ConcurrentHashMap<String, KeyspaceShards> updated = new ConcurrentHashMap<>();
-
-        Set<String> allKeyspaces = new HashSet<>();
-        allKeyspaces.addAll(currentShards.keySet());
-        allKeyspaces.addAll(next.schema.getKeyspaces().names());
-        if (prev != null)
-            allKeyspaces.addAll(prev.schema.getKeyspaces().names());
-
-
-        for (String keyspace : allKeyspaces)
-        {
-            KeyspaceShards current = currentShards.remove(keyspace);
-            KeyspaceShards.UpdateDecision decision = KeyspaceShards.UpdateDecision.decisionForTopologyChange(keyspace, prev, next, current != null);
-            switch (decision)
-            {
-                case MIGRATE_FROM:
-                    // TODO (expected): Implement shard deletion for tracked → untracked migration completion (CASSANDRA-20955)
-                    evictSegmentReferences(keyspace);
-                case NONE:
-                    if (current != null)
-                    {
-                        current.reportAllLogsToCallback();
-                        updated.put(keyspace, current);
-                    }
-                    break;
-                case DROP:
-                    // clean up the log2ShardMap when a keyspace is dropped
-                    if (current != null)
-                        current.forEachShard(s -> s.forEachLog(onDroppedLog));
-                    break;
-                case REPLICA_GROUP:
-                    // if there's an existing keyspace shards instance, update it, otherwise fall through to CREATE
-                    if (current != null)
-                    {
-                        KeyspaceShards ksShards = current.withNewShards(next.schema.getKeyspaceMetadata(keyspace), next, logIdProvider, onNewLog);
-                        updated.put(keyspace, ksShards);
-                        break;
-                    }
-                case CREATE:
-                case MIGRATE_TO:
-                    Preconditions.checkState(current == null,
-                                             "Attempted to create a new keyspace shard for keyspace %s, but it already exists", keyspace);
-                    KeyspaceShards ksShards = KeyspaceShards.make(next.schema.getKeyspaceMetadata(keyspace),
-                                                                  next,
-                                                                  logIdProvider,
-                                                                  onNewLog);
-                    updated.put(keyspace, ksShards);
-                    break;
-                default:
-                    throw new IllegalStateException("Unsupported keyspace shard update: " + decision);
-            }
-        }
-
-        if (!currentShards.isEmpty())
-            throw new IllegalStateException("At least one keyspace shards instance wasn't migrated: " + currentShards);
-
-        return updated;
     }
 
     private static void evictSegmentReferences(String keyspace)
@@ -1372,63 +1290,6 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
     public static class KeyspaceShards
     {
-        private enum UpdateDecision
-        {
-            NONE,
-            CREATE,
-            DROP,
-            REPLICA_GROUP,
-            MIGRATE_TO,
-            MIGRATE_FROM;
-
-            static UpdateDecision decisionForTopologyChange(String keyspace, ClusterMetadata prev, ClusterMetadata next, boolean hasExisting)
-            {
-                KeyspaceMetadata prevKsm = prev != null ? prev.schema.getKeyspaces().get(keyspace).orElse(null) : null;
-                KeyspaceMetadata nextKsm = next.schema.getKeyspaces().get(keyspace).orElse(null);
-
-                if (prevKsm == null && nextKsm == null)
-                {
-                    if (hasExisting)
-                        throw new IllegalStateException(String.format("Mutation tracking exists for unknown keyspace %s", keyspace));
-                    return NONE;
-                }
-
-                // TODO (CASSANDRA-20955): hasExisting should not be possible here once shard cleanup is implemented
-                if (prevKsm == null)
-                    return nextKsm.useMutationTracking() ? (hasExisting ? UpdateDecision.REPLICA_GROUP : UpdateDecision.CREATE) : UpdateDecision.NONE;
-
-                if (nextKsm == null)
-                    return prevKsm.useMutationTracking() ? UpdateDecision.DROP : UpdateDecision.NONE;
-
-                if (!prevKsm.useMutationTracking() && !nextKsm.useMutationTracking())
-                {
-                    // TODO: drop shards after migration to untracked
-//                    Preconditions.checkState(!hasExisting, "Existing shards found for keyspace, but prev & current ksm has mutation tracking disabled");
-                    return UpdateDecision.NONE;
-                }
-
-                if (prevKsm.useMutationTracking() && !nextKsm.useMutationTracking())
-                {
-                    return UpdateDecision.MIGRATE_FROM;
-                }
-
-                if (!prevKsm.useMutationTracking() && nextKsm.useMutationTracking())
-                {
-                    // TODO (CASSANDRA-20955): hasExisting should not be possible here once shard cleanup is implemented.
-                    // Shards from a prior tracked phase can survive a round-trip migration
-                    // (tracked→untracked→tracked) because shard cleanup is not yet implemented.
-                    // Update the replica group instead of failing.
-//                    Preconditions.checkState(!hasExisting, "Existing shard found for keyspace, but prev ksn has mutation tracking disabled");
-                    return hasExisting ? UpdateDecision.REPLICA_GROUP : UpdateDecision.MIGRATE_TO;
-                }
-
-                if (!calculateParticipantsForRange(nextKsm, next).equals(calculateParticipantsForRange(prevKsm, prev)))
-                    return UpdateDecision.REPLICA_GROUP;
-
-                return UpdateDecision.NONE;
-            }
-        }
-
         private final String keyspace;
         private final ShardIntervalBTree shards;
 
@@ -1438,97 +1299,69 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             this.shards = shards;
         }
 
-        private static class ParticipantsForRange
+        static KeyspaceShards make(String keyspace,
+                                   Map<ShardKey, ShardValue> inMetadata,
+                                   int localNodeId,
+                                   LongSupplier logIdProvider,
+                                   BiConsumer<Shard, CoordinatorLog> onNewLog)
         {
-            final Participants participants;
-            final VersionedEndpoints.ForRange forRange;
-
-            public ParticipantsForRange(Participants participants, VersionedEndpoints.ForRange forRange)
-            {
-                this.participants = participants;
-                this.forRange = forRange;
-            }
-
-            @Override
-            public boolean equals(Object o)
-            {
-                if (this == o) return true;
-                if (!(o instanceof ParticipantsForRange)) return false;
-                ParticipantsForRange that = (ParticipantsForRange) o;
-                return participants.equals(that.participants) && forRange.equals(that.forRange);
-            }
-
-            @Override
-            public int hashCode()
-            {
-                return 31 * participants.hashCode() + forRange.hashCode();
-            }
-        }
-
-        private static Map<Range<Token>, ParticipantsForRange> calculateParticipantsForRange(KeyspaceMetadata keyspace, ClusterMetadata cluster)
-        {
-            Map<Range<Token>, ParticipantsForRange> result = new HashMap<>();
-            cluster.placements.get(keyspace.params.replication).writes.forEach((fullTokenRange, forRange) -> {
-                if (!forRange.endpoints().contains(FBUtilities.getBroadcastAddressAndPort()))
-                    return;
-
-                IntArrayList participantList = new IntArrayList(forRange.size(), IntArrayList.DEFAULT_NULL_VALUE);
-                for (InetAddressAndPort endpoint : forRange.endpoints())
-                    participantList.add(cluster.directory.peerId(endpoint).id());
-                Participants participants = new Participants(participantList);
-
-                result.put(fullTokenRange, new ParticipantsForRange(participants, forRange));
-            });
-            return result;
-        }
-
-        static KeyspaceShards make(KeyspaceMetadata keyspace, ClusterMetadata cluster, LongSupplier logIdProvider, BiConsumer<Shard, CoordinatorLog> onNewLog)
-        {
-            Preconditions.checkArgument(keyspace.params.replicationType.isTracked() || cluster.mutationTrackingMigrationState.isMigrating(keyspace.name));
-
             List<Shard> shards = new ArrayList<>();
+            for (Map.Entry<ShardKey, ShardValue> entry : inMetadata.entrySet())
+            {
+                ShardKey key = entry.getKey();
+                ShardValue value = entry.getValue();
 
-            calculateParticipantsForRange(keyspace, cluster).forEach((tokenRange, participantsForRange) -> {
-                Participants participants = participantsForRange.participants;
-                VersionedEndpoints.ForRange forRange = participantsForRange.forRange;
-                shards.add(new Shard(cluster.myNodeId().id(), keyspace.name, forRange.lastModified().getEpoch(), tokenRange, participants, logIdProvider, onNewLog));
-            });
+                if (value.participants.contains(localNodeId))
+                    shards.add(loadShard(keyspace, key, entry.getValue(), localNodeId, logIdProvider, onNewLog));
+            }
             shards.sort(Shard.COMPARATOR);
-            KeyspaceShards keyspaceShards = new KeyspaceShards(keyspace.name, ShardIntervalBTree.fromSorted(shards));
-            keyspaceShards.persistToSystemTables();
-            return keyspaceShards;
+            return new KeyspaceShards(keyspace, ShardIntervalBTree.fromSorted(shards));
         }
 
-        KeyspaceShards withNewShards(KeyspaceMetadata keyspace, ClusterMetadata cluster, LongSupplier logIdProvider, BiConsumer<Shard, CoordinatorLog> onNewLog)
+        KeyspaceShards update(Map<ShardKey, ShardValue> inMetadata,
+                              int localNodeId,
+                              LongSupplier logIdProvider,
+                              BiConsumer<Shard, CoordinatorLog> onNewLog,
+                              BiConsumer<Shard, CoordinatorLog> onDroppedLog)
         {
-            // carry forward all current shards - allow SealingCoordinator to explicitly seal the obsoleted ones
-            List<Shard> newShards = new ArrayList<>();
-            shards.forEach(newShards::add);
-
-            // add all the new shards for the new topology/epoch
-            for (Map.Entry<Range<Token>, ParticipantsForRange> entry : calculateParticipantsForRange(keyspace, cluster).entrySet())
+            List<Shard> updated = new ArrayList<>();
+            for (Map.Entry<ShardKey, ShardValue> entry : inMetadata.entrySet())
             {
-                Range<Token> tokenRange = entry.getKey();
-                ParticipantsForRange participantsForRange = entry.getValue();
-                Participants participants = participantsForRange.participants;
-                VersionedEndpoints.ForRange forRange = participantsForRange.forRange;
+                ShardKey key = entry.getKey();
+                ShardValue value = entry.getValue();
 
-                long rangeEpoch = forRange.lastModified().getEpoch();
-                Shard existing = shards.get(tokenRange, rangeEpoch);
-                if (existing == null)
-                    newShards.add(new Shard(cluster.myNodeId().id(), keyspace.name, rangeEpoch, tokenRange, participants, logIdProvider, onNewLog));
+                if (!value.participants.contains(localNodeId))
+                    continue;
+
+                Shard shard = get(key.range, key.sinceEpoch);
+                if (shard == null)
+                    shard = loadShard(keyspace, key, value, localNodeId, logIdProvider, onNewLog);
+                else
+                    shard.setState(value.state);
+
+                updated.add(shard);
             }
 
-            newShards.sort(Shard.COMPARATOR);
-            newShards.forEach(Shard::reportAllLogsToCallback); // TODO (expected): audit
-            KeyspaceShards keyspaceShards = new KeyspaceShards(keyspace.name, ShardIntervalBTree.fromSorted(newShards));
-            keyspaceShards.persistToSystemTables();
-            return keyspaceShards;
+            forEachShard(shard -> {
+                if (!inMetadata.containsKey(new ShardKey(shard.range, shard.sinceEpoch)))
+                    shard.forEachLog(onDroppedLog);
+            });
+
+            updated.sort(Shard.COMPARATOR);
+            return new KeyspaceShards(keyspace, ShardIntervalBTree.fromSorted(updated));
         }
 
-        void reportAllLogsToCallback()
+        private static Shard loadShard(String keyspace,
+                                       ShardKey key,
+                                       ShardValue value,
+                                       int localNodeId,
+                                       LongSupplier logIdProvider,
+                                       BiConsumer<Shard, CoordinatorLog> onNewLog)
         {
-            shards.forEach(Shard::reportAllLogsToCallback);
+            Shard shard = Shard.load(localNodeId, keyspace, key.sinceEpoch, key.range, value.participants, value.state, logIdProvider, onNewLog);
+            // saves the new primary log to the system table
+            shard.persistLogsToSystemTable();
+            return shard;
         }
 
         MutationId nextMutationId(Token token)
@@ -1536,6 +1369,9 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             Shard shard = shards.latestShardCovering(token);
             if (null == shard)
                 throw new UnknownShardException(token, keyspace);
+            if (shard.state() != ShardState.ACTIVE)
+                throw new CoordinatorBehindException(format("Latest local shard %s covering token %s is %s; write plan must be stale",
+                                                            shard, token, shard.state()));
             return shard.nextMutationId();
         }
 
@@ -1562,7 +1398,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             for (SyncTask task : unwrapped(tasks))
             {
                 Set<Shard> intersectingShards = new HashSet<>();
-                shards.forEachIntersecting(task.rangesToSync, intersectingShards::add);
+                shards.forEachIntersecting(task.rangesToSync, Shard::isActive, intersectingShards::add);
                 for (Shard shard : intersectingShards)
                 {
                     // Ensure that we don't expand outside the ranges of the original sync tasks.
@@ -1593,6 +1429,14 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         void collectDurablyReconciledOffsets(Log2OffsetsMap.Mutable into)
         {
             shards.forEach(Shard::collectDurablyReconciledOffsets, into);
+        }
+
+        /**
+         * Invoke {@code consumer} exactly once for each shard matching {@code filter}.
+         */
+        void forEachShard(Predicate<Shard> filter, Consumer<Shard> consumer)
+        {
+            shards.forEach(filter, consumer);
         }
 
         /**
@@ -1672,46 +1516,6 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         Shard get(Range<Token> range, long sinceEpoch)
         {
             return shards.get(range, sinceEpoch);
-        }
-
-        void persistToSystemTables()
-        {
-            shards.forEach(Shard::persistToSystemTables);
-        }
-
-        static List<KeyspaceShards> loadFromSystemTables(ClusterMetadata cluster, LongSupplier logIdProvider, BiConsumer<Shard, CoordinatorLog> onNewLog)
-        {
-            migrateLegacySinceEpoch(cluster);
-
-            Map<String, List<Shard>> groupedShards = new HashMap<>();
-            for (Shard shard : Shard.loadFromSystemTables(cluster.myNodeId().id(), logIdProvider, onNewLog))
-                groupedShards.computeIfAbsent(shard.keyspace, k -> new ArrayList<>()).add(shard);
-
-            List<KeyspaceShards> keyspaceShards = new ArrayList<>();
-            groupedShards.forEach((keyspace, shards) -> {
-                shards.sort(Shard.COMPARATOR);
-                keyspaceShards.add(new KeyspaceShards(keyspace, ShardIntervalBTree.fromSorted(shards)));
-            });
-            return keyspaceShards;
-        }
-
-        /*
-         * We used a hard-coded shim value in dev previously instead of using the epoch from placements,
-         * so now we need to migrate all the shards/logs rows in system tables to use the correct values.
-         */
-        private static void migrateLegacySinceEpoch(ClusterMetadata cluster)
-        {
-            Shard.migrateLegacySinceEpoch(cluster.partitioner.getTokenFactory(), (keyspace, range, participants) -> {
-                KeyspaceMetadata ksm = cluster.schema.getKeyspaces().getNullable(keyspace);
-                if (ksm == null)
-                    return Shard.SinceEpochResolver.UNRESOLVED;
-
-                ParticipantsForRange current = calculateParticipantsForRange(ksm, cluster).get(range);
-                if (current == null || !current.participants.equals(participants))
-                    return Shard.SinceEpochResolver.UNRESOLVED;
-
-                return current.forRange.lastModified().getEpoch();
-            });
         }
     }
 
@@ -2180,7 +1984,10 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             KeyspaceShards shards = service.keyspaceShards.get(keyspace);
             List<Long> ids = new ArrayList<>();
             if (shards != null)
-                shards.forEachShard(s -> ids.add((long) s.currentLocalLog().logId.hostLogId));
+                shards.forEachShard(s -> {
+                    if (s.currentLocalLog() != null)
+                        ids.add((long) s.currentLocalLog().logId.hostLogId);
+                });
             return ids;
         }
 
@@ -2205,9 +2012,9 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             return service.keyspaceShards.get(keyspace);
         }
 
-        public static void onNewClusterMetadata(MutationTrackingService service, @Nullable ClusterMetadata prev, ClusterMetadata next)
+        public static void onNewClusterMetadata(MutationTrackingService service, ClusterMetadata next)
         {
-            service.onNewClusterMetadata(prev, next);
+            service.onNewClusterMetadata(next);
         }
 
         public static long countLogsFor(MutationTrackingService service, String keyspace)
@@ -2244,7 +2051,12 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
          */
         public static void setKeyspaceShardsUnsafe(MutationTrackingService service, String keyspace, KeyspaceShards shards)
         {
-            service.keyspaceShards.put(keyspace, shards);
+            ImmutableMap.Builder<String, KeyspaceShards> updated = ImmutableMap.builder();
+            service.keyspaceShards.forEach((name, existing) -> {
+                if (!name.equals(keyspace))
+                    updated.put(name, existing);
+            });
+            service.keyspaceShards = updated.put(keyspace, shards).build();
             shards.forEachShard(shard -> shard.forEachLog(log -> service.log2ShardMap.put(log.logId, shard)));
         }
     }

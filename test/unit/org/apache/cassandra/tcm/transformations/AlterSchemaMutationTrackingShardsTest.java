@@ -35,6 +35,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.replication.MutationJournal;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
+import org.apache.cassandra.replication.ShardState;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.SchemaTransformation;
 import org.apache.cassandra.service.ClientState;
@@ -110,7 +111,7 @@ public class AlterSchemaMutationTrackingShardsTest
             for (InetAddressAndPort endpoint : writes.endpoints.get(i).endpoints())
                 expected.add(metadata.directory.peerId(endpoint).id());
             assertEquals(expected, shard.participants.asSet());
-            assertEquals(ShardValue.State.ACTIVE, shard.state);
+            assertEquals(ShardState.ACTIVE, shard.state);
             assertEquals(ShardValue.UNSET, shard.sealingEpoch);
             assertEquals(ShardValue.UNSET, shard.sealedEpoch);
         }
@@ -281,10 +282,10 @@ public class AlterSchemaMutationTrackingShardsTest
         assertNotNull(after);
         assertEquals(before.keySet(), after.keySet());
         before.forEach((key, value) -> {
-            assertEquals(ShardValue.State.ACTIVE, value.state);
+            assertEquals(ShardState.ACTIVE, value.state);
             ShardValue disabled = after.get(key);
             assertEquals(value.participants, disabled.participants);
-            assertEquals(ShardValue.State.DISABLED, disabled.state);
+            assertEquals(ShardState.DISABLED, disabled.state);
             assertEquals(ShardValue.UNSET, disabled.sealingEpoch);
             assertEquals(ShardValue.UNSET, disabled.sealedEpoch);
         });
