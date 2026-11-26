@@ -322,7 +322,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         ClusterMetadataService.instance().log().addListener(tcmListener);
     }
 
-    public synchronized boolean isStarted()
+    public boolean isStarted()
     {
         return started;
     }
