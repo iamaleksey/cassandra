@@ -903,11 +903,11 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
      *
      * @param keyspace the keyspace to collect offsets for
      * @param ranges the token ranges to find overlapping shards for
-     * @return a map from shard range to the union of witnessed offsets per coordinator log
+     * @return a map from shard key to the union of witnessed offsets per coordinator log
      */
-    public Map<Range<Token>, Map<CoordinatorLogId, Offsets.Immutable>> collectWitnessedOffsetsForRanges(String keyspace, Collection<Range<Token>> ranges, Set<Integer> liveHostIds)
+    public Map<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> collectWitnessedOffsetsForRanges(String keyspace, Collection<Range<Token>> ranges, Set<Integer> liveHostIds)
     {
-        Map<Range<Token>, Map<CoordinatorLogId, Offsets.Immutable>> result = new HashMap<>();
+        Map<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> result = new HashMap<>();
         shardLock.readLock().lock();
         try
         {
@@ -915,11 +915,14 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             if (ksShards != null)
             {
                 ksShards.forEachShard(shard -> {
+                    if (shard.isSealed())
+                        return;
+
                     for (Range<Token> range : ranges)
                     {
                         if (shard.range.intersects(range))
                         {
-                            result.put(shard.range, shard.collectUnionOfWitnessedOffsetsPerLog(liveHostIds));
+                            result.put(new ShardKey(shard.range, shard.sinceEpoch), shard.collectUnionOfWitnessedOffsetsPerLog(liveHostIds));
                             break;
                         }
                     }
