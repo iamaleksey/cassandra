@@ -1050,7 +1050,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
      * Allocate and persist the next host log id.
      * We only do this on startup and when rotating logs.
      */
-    private synchronized int nextHostLogId()
+    private int nextHostLogId()
     {
         synchronized (hostLogIdLock)
         {
