@@ -351,14 +351,14 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         return localReads;
     }
 
-    public MutationId nextMutationId(String keyspace, Token token)
+    public MutationIdAndShardEpoch nextMutationId(String keyspace, Token token)
     {
         shardLock.readLock().lock();
         try
         {
-            MutationId id = getShards(keyspace).nextMutationId(token);
-            logger.trace("Created new mutation id {}", id);
-            return id;
+            MutationIdAndShardEpoch idAndEpoch = getShards(keyspace).nextMutationId(token);
+            logger.trace("Created new mutation id {}", idAndEpoch);
+            return idAndEpoch;
         }
         finally
         {
@@ -542,10 +542,14 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
     }
 
     /**
-     * Resolve the shard owning the mutation's coordinator log. Must be called before the mutation is written
-     * to the mutation journal, so that mutations of unknown coordinator logs never make it there.
+     * Resolve the shard owning the mutation's coordinator log: by log id if the log is known locally, otherwise by
+     * the mutation's token and shard epoch. In the latter case the log is created in the resolved shard.
+     * <p>
+     * Must be called before the mutation is written to the mutation journal, so that mutations whose shard can't be
+     * resolved never make it there.
      *
-     * @throws UnknownShardException if the coordinator log is not known locally
+     * @throws UnknownShardException if the coordinator log is unknown locally and no local shard covers the
+     *         mutation's token at its shard epoch (or the mutation carries no shard epoch)
      */
     @Nonnull
     public TrackedWrite prepareWrite(Mutation mutation)
@@ -555,8 +559,16 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
         Shard shard = getShardNullable(logId);
         if (null == shard)
-            throw new UnknownShardException(format("Could not find shard for coordinator log %s in keyspace %s", logId, mutation.getKeyspaceName()));
-        return new TrackedWrite(shard, mutation);
+            shard = lookUpShardForUnknownLog(mutation);
+        if (null != shard)
+            return new TrackedWrite(shard, mutation);
+
+        String msg = mutation.hasShardEpoch()
+                   ? format("Could not find shard for coordinator log %s in keyspace %s at token %s and shard epoch %d",
+                            logId, mutation.getKeyspaceName(), mutation.key().getToken(), mutation.shardEpoch())
+                   : format("Could not find shard for coordinator log %s in keyspace %s",
+                            logId, mutation.getKeyspaceName());
+        throw new UnknownShardException(msg);
     }
 
     /**
@@ -569,7 +581,8 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
      * <p>
      * A replayed record was already registered with its shard when it was originally coordinated. The owning shard is
      * determined by the record's log id, not its token: a range has one shard per topology generation, and the latest
-     * shard covering the token is not necessarily the one that owns the log. If the log is unknown there is nothing
+     * shard covering the token is not necessarily the one that owns the log. If the log is unknown, but the record
+     * carries its shard epoch, the shard is resolved by the record's token and shard epoch. Otherwise there is nothing
      * left to reconcile it against, and the only thing that still has to happen is for the record to reach the
      * memtable so the data is not lost.
      *
@@ -583,14 +596,40 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
     public TrackedWrite prepareReplay(Mutation mutation)
     {
         Preconditions.checkArgument(!mutation.id().isNone());
-        Shard shard = getShardNullable(mutation.id().asLogId());
+        CoordinatorLogId logId = mutation.id().asLogId();
+
+        Shard shard = getShardNullable(logId);
         if (null == shard)
-        {
-            noSpamLogger.warn("Replaying journal record for {} with unknown log {}; applying without registration",
-                              mutation.getKeyspaceName(), mutation.id().asLogId());
+            shard = lookUpShardForUnknownLog(mutation);
+        if (null != shard)
+            return new TrackedWrite(shard, mutation);
+
+        noSpamLogger.warn("Replaying journal record for {} with unknown log {}; applying without registration",
+                          mutation.getKeyspaceName(), logId);
+        return null;
+    }
+
+    @Nullable
+    private Shard lookUpShardForUnknownLog(Mutation mutation)
+    {
+        if (!mutation.hasShardEpoch())
             return null;
+
+        shardLock.readLock().lock();
+        try
+        {
+            KeyspaceShards shards = keyspaceShards.get(mutation.getKeyspaceName());
+            Shard shard = shards != null
+                        ? shards.getCovering(mutation.key().getToken(), mutation.shardEpoch())
+                        : null;
+            if (null != shard)
+                shard.getOrCreate(mutation.id().asLogId());
+            return shard;
         }
-        return new TrackedWrite(shard, mutation);
+        finally
+        {
+            shardLock.readLock().unlock();
+        }
     }
 
     @VisibleForTesting
@@ -1367,7 +1406,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             return shard;
         }
 
-        MutationId nextMutationId(Token token)
+        MutationIdAndShardEpoch nextMutationId(Token token)
         {
             Shard shard = shards.latestShardCovering(token);
             if (null == shard)
@@ -1375,7 +1414,11 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             if (shard.state() != ShardState.ACTIVE)
                 throw new CoordinatorBehindException(format("Latest local shard %s covering token %s is %s; write plan must be stale",
                                                             shard, token, shard.state()));
-            return shard.nextMutationId();
+             // only attach the shard epoch if every node is known to understand it
+            long shardEpoch = Version.getClusterSafeVersion().isAtLeast(Version.V2)
+                            ? shard.sinceEpoch
+                            : Mutation.NO_SHARD_EPOCH;
+            return new MutationIdAndShardEpoch(shard.nextMutationId(), shardEpoch);
         }
 
         MutationSummary createSummaryForKey(DecoratedKey key, TableId tableId, boolean includePending)
@@ -1519,6 +1562,12 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         Shard get(Range<Token> range, long sinceEpoch)
         {
             return shards.get(range, sinceEpoch);
+        }
+
+        @Nullable
+        Shard getCovering(Token token, long sinceEpoch)
+        {
+            return shards.getCovering(token, sinceEpoch);
         }
     }
 
@@ -2037,7 +2086,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             LongSupplier logId = () -> CoordinatorLogId.asLong(localNodeId, hostLogId.getAndIncrement());
             Participants participants = new Participants(List.of(localNodeId));
             for (Range<Token> range : shardRanges)
-                shards.add(new Shard(localNodeId, keyspace, Epoch.EMPTY.getEpoch(), range, participants, logId, (s, l) -> {}));
+                shards.add(new Shard(localNodeId, keyspace, Epoch.FIRST.getEpoch(), range, participants, logId, (s, l) -> {}));
             shards.sort(Shard.COMPARATOR);
             return new KeyspaceShards(keyspace, ShardIntervalBTree.fromSorted(shards));
         }

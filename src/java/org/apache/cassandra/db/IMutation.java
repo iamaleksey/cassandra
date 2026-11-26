@@ -36,7 +36,7 @@ public interface IMutation
     long MAX_MUTATION_SIZE = DatabaseDescriptor.getMaxMutationSize();
 
     MutationId id();
-    IMutation withMutationId(MutationId mutationId);
+    IMutation withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch);
     void apply();
     String getKeyspaceName();
     Collection<TableId> getTableIds();

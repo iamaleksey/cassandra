@@ -35,6 +35,7 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.distributed.test.tracking.PaxosMigrationTestUtils.MessageSpy;
 import org.apache.cassandra.metrics.ClientRequestsMetricsHolder;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.replication.Version;
 
 import static org.apache.cassandra.distributed.test.tracking.PaxosMigrationTestUtils.alterReplicationType;
 import static org.apache.cassandra.distributed.test.tracking.PaxosMigrationTestUtils.assertCasApplied;
@@ -68,6 +69,7 @@ public class PaxosMutationTrackingForwardingV1Test extends TestBaseImpl
     public static void setup() throws Throwable
     {
         CassandraRelevantProperties.DISABLE_CONSENSUS_REQUEST_FORWARDING.setBoolean(true);
+        CassandraRelevantProperties.MT_CLUSTER_SAFE_VERSION.setInt(Version.V2.version());
         cluster = init(buildPaxosCluster(4, "v1").start());
         pauseHintsAndReconciler(cluster);
     }
@@ -78,6 +80,7 @@ public class PaxosMutationTrackingForwardingV1Test extends TestBaseImpl
         if (cluster != null)
             cluster.close();
         CassandraRelevantProperties.DISABLE_CONSENSUS_REQUEST_FORWARDING.reset();
+        CassandraRelevantProperties.MT_CLUSTER_SAFE_VERSION.reset();
     }
 
     @After

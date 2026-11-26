@@ -136,7 +136,7 @@ public class TrackedUnreconciledPromotionTest
     {
         TableMetadata metadata = cfs.metadata();
         DecoratedKey key = metadata.partitioner.decorateKey(ByteBufferUtil.bytes(k));
-        MutationId id = MutationTrackingService.instance().nextMutationId(metadata.keyspace, key.getToken());
+        MutationId id = MutationTrackingService.instance().nextMutationId(metadata.keyspace, key.getToken()).id;
         SimpleBuilders.MutationBuilder builder = new SimpleBuilders.MutationBuilder(id, metadata.keyspace, key);
         PartitionUpdate.SimpleBuilder partition = builder.update(metadata);
         partition.row().add("v", v);

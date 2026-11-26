@@ -595,4 +595,40 @@ public class ShardIntervalBTreeTest
         // unrelated entries are still reachable
         assertSame(b, less.get(range(100, 200), 2L));
     }
+
+    @Test
+    public void testGetCoveringEmptyTreeReturnsNull()
+    {
+        assertNull(new ShardIntervalBTree().getCovering(tk(50), 1L));
+    }
+
+    @Test
+    public void testGetCoveringPicksShardOfMatchingEpoch()
+    {
+        Shard older = shard(range(0, 200), 1L);
+        Shard newerLeft = shard(range(0, 100), 5L);
+        Shard newerRight = shard(range(100, 200), 5L);
+        ShardIntervalBTree map = new ShardIntervalBTree().with(older).with(newerLeft).with(newerRight);
+
+        assertSame(older, map.getCovering(tk(50), 1L));
+        assertSame(older, map.getCovering(tk(150), 1L));
+        assertSame(newerLeft, map.getCovering(tk(50), 5L));
+        assertSame(newerLeft, map.getCovering(tk(100), 5L));
+        assertSame(newerRight, map.getCovering(tk(101), 5L));
+        assertNull(map.getCovering(tk(50), 3L));
+    }
+
+    @Test
+    public void testGetCoveringBoundaries()
+    {
+        Shard s = shard(range(0, 100), 1L);
+        Shard toMax = shard(rangeToMax(100), 1L);
+        ShardIntervalBTree map = new ShardIntervalBTree().with(s).with(toMax);
+
+        assertNull(map.getCovering(tk(0), 1L));
+        assertSame(s, map.getCovering(tk(1), 1L));
+        assertSame(s, map.getCovering(tk(100), 1L));
+        assertSame(toMax, map.getCovering(tk(101), 1L));
+        assertNull(map.getCovering(MIN, 1L));
+    }
 }

@@ -37,7 +37,9 @@ import org.apache.cassandra.db.BufferClustering;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.SystemKeyspace;
@@ -49,7 +51,11 @@ import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.replication.CoordinatorLogId;
+import org.apache.cassandra.replication.MutationId;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.paxos.Ballot;
@@ -172,5 +178,41 @@ public class PaxosRowsTest
         {
             Assert.assertEquals(expected, Lists.newArrayList(iterator));
         }
+    }
+
+    @Test
+    public void testCommittedShardEpochRoundTrip()
+    {
+        String shardEpochKs = "paxos_rows_shard_epoch_ks";
+        SchemaLoader.createKeyspace(shardEpochKs, KeyspaceParams.simple(1),
+                                    CreateTableStatement.parse("CREATE TABLE tbl (k INT PRIMARY KEY, v INT)", shardEpochKs));
+        TableMetadata table = Schema.instance.getTableMetadata(shardEpochKs, "tbl");
+        DecoratedKey key = dk(42);
+        Ballot[] ballots = createBallots(3);
+        MutationId id = new MutationId(CoordinatorLogId.asLong(1, 2), MutationId.sequenceId(3, 4));
+
+        SystemKeyspace.savePaxosCommit(trackedCommitFor(table, ballots[0], key, id, 7L));
+        Commit.Committed committed = SystemKeyspace.loadPaxosState(key, table, FBUtilities.nowInSeconds()).committed;
+        Assert.assertEquals(ballots[0], committed.ballot);
+        Assert.assertEquals(id, committed.mutation.id());
+        Assert.assertEquals(7L, committed.mutation.shardEpoch());
+
+        SystemKeyspace.savePaxosCommit(trackedCommitFor(table, ballots[1], key, id, Mutation.NO_SHARD_EPOCH));
+        committed = SystemKeyspace.loadPaxosState(key, table, FBUtilities.nowInSeconds()).committed;
+        Assert.assertEquals(ballots[1], committed.ballot);
+        Assert.assertEquals(id, committed.mutation.id());
+        Assert.assertFalse(committed.mutation.hasShardEpoch());
+
+        SystemKeyspace.savePaxosCommit(trackedCommitFor(table, ballots[2], key, id, 9L));
+        Ballot last = createBallots(1)[0];
+        SystemKeyspace.savePaxosCommit(Commit.create(last, nonEmptyUpdate(last, table, key)));
+        committed = SystemKeyspace.loadPaxosState(key, table, FBUtilities.nowInSeconds()).committed;
+        Assert.assertTrue(committed.mutation.id().isNone());
+        Assert.assertFalse(committed.mutation.hasShardEpoch());
+    }
+
+    static Commit trackedCommitFor(TableMetadata table, Ballot ballot, DecoratedKey key, MutationId id, long shardEpoch)
+    {
+        return Commit.create(ballot, new Mutation(id, shardEpoch, nonEmptyUpdate(ballot, table, key), PotentialTxnConflicts.ALLOW));
     }
 }

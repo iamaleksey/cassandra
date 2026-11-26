@@ -90,9 +90,9 @@ public class CounterMutation implements IMutation
     }
 
     @Override
-    public CounterMutation withMutationId(MutationId mutationId)
+    public CounterMutation withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
     {
-        return new CounterMutation(mutation.withMutationId(mutationId), consistency);
+        return new CounterMutation(mutation.withMutationIdAndShardEpoch(mutationId, shardEpoch), consistency);
     }
 
     public String getKeyspaceName()
@@ -162,23 +162,24 @@ public class CounterMutation implements IMutation
      */
     public Mutation applyCounterMutation() throws WriteTimeoutException
     {
-        return applyCounterMutation(null);
+        return applyCounterMutation(mutation.id(), mutation.shardEpoch());
     }
 
     /**
-     * Applies the counter mutation with an optional mutation ID for tracked keyspaces.
+     * Applies the counter mutation with a mutation ID and shard epoch for tracked keyspaces.
      *
      * For tracked keyspaces, the mutation ID is assigned to the concrete result BEFORE
      * it is applied, ensuring the concrete counter values (not the operation) are
      * journaled and tracked with the ID.
      *
-     * @param mutationId the mutation ID to assign to the concrete result, or null for non-tracked
-     * @return the applied resulting Mutation (with ID if provided)
+     * @param mutationId the mutation ID to assign to the concrete result, or none for non-tracked
+     * @param shardEpoch the epoch of the shard that allocated {@code mutationId}
+     * @return the applied resulting Mutation (with ID and shard epoch if provided)
      */
-    public Mutation applyCounterMutation(MutationId mutationId) throws WriteTimeoutException
+    public Mutation applyCounterMutation(MutationId mutationId, long shardEpoch) throws WriteTimeoutException
     {
-        MutationId idToUse = (mutationId != null && !mutationId.isNone()) ? mutationId : id();
-        Mutation.PartitionUpdateCollector resultBuilder = new Mutation.PartitionUpdateCollector(idToUse, getKeyspaceName(), key());
+        Mutation.PartitionUpdateCollector resultBuilder =
+            new Mutation.PartitionUpdateCollector(mutationId, shardEpoch, getKeyspaceName(), key());
         Keyspace keyspace = Keyspace.open(getKeyspaceName());
 
         List<Lock> locks = new ArrayList<>();

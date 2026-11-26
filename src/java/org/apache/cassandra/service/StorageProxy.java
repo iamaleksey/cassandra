@@ -142,6 +142,7 @@ import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.replication.MutationId;
+import org.apache.cassandra.replication.MutationIdAndShardEpoch;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.replication.TrackedWriteRequest;
 import org.apache.cassandra.schema.PartitionDenylist;
@@ -858,7 +859,7 @@ public class StorageProxy implements StorageProxyMBean
                         commit.mutation.id(), ksName, commit.metadata().name, commit.partitionKey());
             Tracing.trace("Stripping mutation ID {} from V2 paxos sendCommit for {}.{} partition {} - keyspace migrated to untracked",
                           commit.mutation.id(), ksName, commit.metadata().name, commit.partitionKey());
-            commit = commit.withMutationId(MutationId.none());
+            commit = commit.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
         }
 
         // Non-tracked keyspaces OR already has mutation ID: fire and forget to target replicas
@@ -1056,7 +1057,7 @@ public class StorageProxy implements StorageProxyMBean
                                 proposal.mutation.id(), keyspaceName, proposal.metadata().name, proposal.partitionKey());
                     Tracing.trace("Stripping mutation ID {} from V1 paxos commit for {}.{} partition {} - keyspace migrated to untracked",
                                   proposal.mutation.id(), keyspaceName, proposal.metadata().name, proposal.partitionKey());
-                    reconciled = proposal.withMutationId(MutationId.none());
+                    reconciled = proposal.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
                 }
 
                 if (shouldBeTracked)
@@ -1109,8 +1110,9 @@ public class StorageProxy implements StorageProxyMBean
         boolean mustAllocateMutationId = proposal.mutation.id().isNone();
         if (mustAllocateMutationId)
         {
-            mutationId = MutationTrackingService.instance().nextMutationId(keyspaceName, tk);
-            proposal = proposal.withMutationId(mutationId);
+            MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(keyspaceName, tk);
+            mutationId = idAndEpoch.id;
+            proposal = proposal.withMutationIdAndShardEpoch(mutationId, idAndEpoch.epoch);
         }
         else
         {

@@ -366,7 +366,7 @@ public class Shard
         return getOrCreate(mutationId.logId());
     }
 
-    private CoordinatorLog getOrCreate(CoordinatorLogId logId)
+    CoordinatorLog getOrCreate(CoordinatorLogId logId)
     {
         return getOrCreate(logId.asLong());
     }

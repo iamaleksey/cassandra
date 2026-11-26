@@ -143,6 +143,15 @@ final class ShardIntervalBTree
             sinceEpoch, null, null);
     }
 
+    @Nullable
+    Shard getCovering(Token token, long sinceEpoch)
+    {
+        return IntervalBTree.accumulate(
+            tree, PointQueryComparators.INSTANCE, token,
+            (epoch, ignore, shard, acc) -> shard.sinceEpoch == epoch ? shard : acc,
+            sinceEpoch, null, null);
+    }
+
     /**
      * Apply {@code consumer} to every shard whose range covers {@code token}.
      */

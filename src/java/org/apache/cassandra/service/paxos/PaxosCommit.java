@@ -47,6 +47,7 @@ import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.replication.MutationId;
+import org.apache.cassandra.replication.MutationIdAndShardEpoch;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.service.paxos.Paxos.Participants;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
@@ -151,9 +152,9 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
             if (commit.mutation.id().isNone())
             {
                 Token token = commit.partitionKey().getToken();
-                MutationId mutationId = MutationTrackingService.instance().nextMutationId(commit.metadata().keyspace, token);
+                MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(commit.metadata().keyspace, token);
                 allocatedMutationId = true;
-                Mutation mutationWithId = commit.makeMutation(mutationId);
+                Mutation mutationWithId = commit.makeMutation(idAndEpoch.id, idAndEpoch.epoch);
                 commitToUse = new Commit.Agreed(commit.ballot, mutationWithId);
             }
 
@@ -175,7 +176,7 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
                         commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
             Tracing.trace("Stripping mutation ID {} from PaxosCommit for {}.{} partition {} - keyspace migrated to untracked",
                           commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
-            commitToUse = commit.withMutationId(MutationId.none());
+            commitToUse = commit.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
         }
 
         this.tracked = isTracked;

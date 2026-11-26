@@ -21,6 +21,11 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -44,6 +49,7 @@ import static java.lang.String.format;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Decommission of a node in a tracked keyspace (single-token, no vnodes), exercising the leave-side shard sealing
@@ -101,7 +107,7 @@ public class TrackedUnbootstrapTest extends TestBaseImpl
                 ClusterUtils.awaitRingHealthy(cluster.get(n));
 
             int rows = 1000;
-            Map<Integer, Integer> expected = new HashMap<>();
+            Map<Integer, Integer> expected = new ConcurrentHashMap<>();
             for (int i = 0; i < rows; i++)
             {
                 cluster.coordinator(1).execute(format("INSERT INTO %s.%s (pk, v) VALUES (?, ?)", KEYSPACE, TABLE),
@@ -109,7 +115,54 @@ public class TrackedUnbootstrapTest extends TestBaseImpl
                 expected.put(i, i);
             }
 
+            // Keep client writes running in the background for the whole duration of the decommission, through
+            // surviving coordinators (nodes 1 and 2; the leaving node is node DECOMMISSION_TARGET). The obsoleted
+            // shards must still reconcile and seal despite the in-flight writes and the departing participant. Only
+            // acked keys are recorded, continuing past the baseline range so the read-back is exact.
+            AtomicBoolean done = new AtomicBoolean(false);
+            AtomicInteger nextKey = new AtomicInteger(rows);
+            AtomicReference<Throwable> bgError = new AtomicReference<>();
+            Thread writer = new Thread(() -> {
+                while (!done.get())
+                {
+                    int k = nextKey.getAndIncrement();
+                    // Writes can race the in-flight topology change and hit a retryable "ring has changed" error;
+                    // retry the (idempotent) insert until it is acknowledged, as a real client would.
+                    for (int attempt = 1; ; attempt++)
+                    {
+                        try
+                        {
+                            cluster.coordinator((k % 2) + 1)
+                                   .execute(format("INSERT INTO %s.%s (pk, v) VALUES (?, ?)", KEYSPACE, TABLE),
+                                            ConsistencyLevel.QUORUM, k, k);
+                            expected.put(k, k);
+                            break;
+                        }
+                        catch (Throwable t)
+                        {
+                            if (done.get())
+                                return; // shutting down; drop this in-flight write
+                            if (attempt >= 100)
+                            {
+                                bgError.set(t);
+                                return;
+                            }
+                            LockSupport.parkNanos(20_000_000L); // 20ms backoff, then retry the same key
+                        }
+                    }
+                    LockSupport.parkNanos(5_000_000L); // ~5ms think-time: exercise concurrency without saturating the test cluster
+                }
+            }, "background-writer");
+            writer.start();
+
             cluster.get(DECOMMISSION_TARGET).nodetoolResult("decommission", "--force").asserts().success();
+
+            // Stop background writes and surface any failure.
+            done.set(true);
+            writer.join();
+            if (bgError.get() != null)
+                throw new AssertionError("Background writes failed during decommission", bgError.get());
+            assertTrue("expected concurrent writes to run during the decommission", nextKey.get() > rows);
 
             // Correctness invariant after decommission: no surviving node may keep an *unsealed* shard that still
             // lists the departed node as a participant. Such a shard could never finish background reconciliation
