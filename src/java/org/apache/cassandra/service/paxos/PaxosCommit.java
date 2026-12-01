@@ -52,6 +52,8 @@ import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.service.paxos.Paxos.Participants;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.ConditionAsConsumer;
@@ -530,10 +532,14 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
             ClusterMetadata metadata = ClusterMetadata.current();
 
             boolean coordinatorSaysTracked = !agreed.mutation.id().isNone();
-            MigrationRouter.checkPaxosCommitMigration(metadata, message, message.from(),
-                                                      agreed.metadata().keyspace, agreed.metadata().id,
-                                                      agreed.partitionKey().getToken(),
-                                                      coordinatorSaysTracked);
+            metadata = MigrationRouter.checkPaxosCommitMigration(metadata, message, message.from(),
+                                                                 agreed.metadata().keyspace, agreed.metadata().id,
+                                                                 agreed.partitionKey().getToken(),
+                                                                 coordinatorSaysTracked);
+
+            Epoch awaitAtLeast = Epoch.max(message.epoch(), Epoch.create(agreed.mutation.shardEpoch()));
+            if (awaitAtLeast.isAfter(metadata.epoch))
+                ClusterMetadataService.instance().fetchLogFromPeerOrCMSAsync(metadata, message.from(), awaitAtLeast);
 
             NoPayload response = execute(message.payload);
             // NOTE: for correctness, this must be our last action, so that we cannot throw an error and send both a response and a failure response
