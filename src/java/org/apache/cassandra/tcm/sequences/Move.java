@@ -48,7 +48,9 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.RangesByEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.replication.MutationTrackingShards;
+import org.apache.cassandra.replication.SealingCoordinator;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.ReplicationParams;
@@ -230,11 +232,16 @@ public class Move extends MultiStepOperation<Epoch>
                                 metadata.directory.endpoint(startMove.nodeId()),
                                 metadata.tokenMap.tokens(startMove.nodeId()),
                                 finishMove.newTokens);
+
+                    if (MutationTrackingService.isEnabled())
+                        SealingCoordinator.sealShardsAtStartMove(metadata, latestModification);
+
                     ClusterMetadataService.instance().commit(startMove);
                 }
                 catch (Throwable t)
                 {
                     JVMStabilityInspector.inspectThrowable(t);
+                    logger.warn("Exception sealing obsoleted MT shards or committing startMove", t);
                     return continuable();
                 }
                 break;
@@ -242,6 +249,10 @@ public class Move extends MultiStepOperation<Epoch>
                 try
                 {
                     ClusterMetadata metadata = ClusterMetadata.current();
+
+                    if (MutationTrackingService.isEnabled())
+                        SealingCoordinator.sealShardsAtMidMove(metadata, latestModification);
+
                     logger.info("fetching new ranges and streaming old ranges");
                     StreamPlan streamPlan = new StreamPlan(StreamOperation.RELOCATION);
                     Keyspaces keyspaces = Schema.instance.getNonLocalStrategyKeyspaces();
@@ -332,13 +343,14 @@ public class Move extends MultiStepOperation<Epoch>
             case RETIRE_SINGLE_NODE_SEQUENCE:
                 try
                 {
-                    // TODO (required): mutation tracking shard sealing for move is not yet implemented
+                    if (MutationTrackingService.isEnabled())
+                        SealingCoordinator.sealShardsAtFinishMove(ClusterMetadata.current(), latestModification);
                     metadata = ClusterMetadataService.instance().commit(retireSequence());
                 }
                 catch (Throwable t)
                 {
                     JVMStabilityInspector.inspectThrowable(t);
-                    logger.warn("Exception committing retireSequence", t);
+                    logger.warn("Exception sealing obsoleted MT shards or committing retireSequence", t);
                     return continuable();
                 }
                 ClusterMetadataService.instance().ensureCMSPlacement(metadata);

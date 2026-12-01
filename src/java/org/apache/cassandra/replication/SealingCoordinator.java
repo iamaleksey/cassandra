@@ -401,6 +401,103 @@ public final class SealingCoordinator
     }
 
     /*
+     * MOVE sequence illustrated. Stages in which write placements
+     * remain unchanged, and only read placements change, are skipped
+     * here as irrelevant to sharding / sealing.
+     *
+     * There is a tracked keyspace with RF=3.
+     * Node n20 with token=20 is moved to token=25 (keeping its name).
+     *
+     * Notation and sealing mechanics are the same as in the BOOTSTRAP
+     * diagram above; all participants, including the moving node, take
+     * part in sealing.
+     *
+     * 1. Initial state at e0:
+     *
+     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+     *
+     * 2. PREPARE_MOVE at e1:
+     *
+     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+     *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e1
+     *    + (20,25] | {n30,n40,n50}     | e1 | ACTIVE
+     *    + (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+     *
+     * 3. MARK_SHARDS_SEALED at e2, before committing START_MOVE:
+     *
+     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+     *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+     *      (20,25] | {n30,n40,n50}     | e1 | ACTIVE
+     *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+     *
+     * 4. START_MOVE at e3:
+     *
+     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+     *    > (20,25] | {n30,n40,n50}     | e1 | SEALING@e3
+     *    + (20,25] | {n20,n30,n40,n50} | e3 | ACTIVE
+     *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+     *
+     * 5. MARK_SHARDS_SEALED at e4, before streaming [*]:
+     *
+     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+     *    > (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
+     *      (20,25] | {n20,n30,n40,n50} | e3 | ACTIVE
+     *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+     *
+     * 6. FINISH_MOVE at e6 (MID_MOVE at e5 is not shown since it only affects read placements):
+     *
+     *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e6
+     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+     *      (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
+     *    > (20,25] | {n20,n30,n40,n50} | e3 | SEALING@e6
+     *    + (10,25] | {n20,n30,n40}     | e6 | ACTIVE
+     *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+     *
+     * 7. MARK_SHARDS_SEALED at e7, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e8):
+     *
+     *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e7
+     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+     *      (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
+     *    > (20,25] | {n20,n30,n40,n50} | e3 | SEALED@e7
+     *      (10,25] | {n20,n30,n40}     | e6 | ACTIVE
+     *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+     *
+     * [*] At this stage, after sealing the shards, we stream the sstables.
+     * As with the other topology changes, the receiving node strips all the
+     * log offsets from the streamed SSTables' metadata: it was never
+     * a participant of the sealed shards, so while they are present in
+     * cluster metadata, it holds no local state for them.
+     */
+
+    /**
+     * Seal the shards obsoleted by PREPARE_MOVE (range splits) before committing START_MOVE.
+     */
+    public static void sealShardsAtStartMove(ClusterMetadata metadata, Epoch prepareEpoch)
+    {
+        seal(metadata, prepareEpoch);
+    }
+
+    /**
+     * Seal the shards obsoleted by START_MOVE at MID_MOVE, before streaming.
+     */
+    public static void sealShardsAtMidMove(ClusterMetadata metadata, Epoch startEpoch)
+    {
+        seal(metadata, startEpoch);
+    }
+
+    /**
+     * Seal the shards obsoleted by FINISH_MOVE: the intermediate, over-replicated shards created during START_MOVE,
+     * plus the shards over the ranges merged at the moving node's old token.
+     */
+    public static void sealShardsAtFinishMove(ClusterMetadata metadata, Epoch finishEpoch)
+    {
+        seal(metadata, finishEpoch);
+    }
+
+    /*
      * Sealing logic. The shards to seal at a step are those marked SEALING by the transformation committed at the given epoch.
      */
 
