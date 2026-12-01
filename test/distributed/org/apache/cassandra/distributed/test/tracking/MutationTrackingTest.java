@@ -347,7 +347,7 @@ public class MutationTrackingTest extends TestBaseImpl
             cluster.get(1).runOnInstance(() -> MutationTrackingService.instance().pauseOffsetsPersisterForTesting());
 
             // Assertion 1: witness count survived. The final tick wrote coordinator_logs,
-            // so MTS.start's loadFromSystemTables on the next boot saw the witnesses.
+            // so the shards mirrored from cluster metadata on the next boot loaded the witnesses.
             int postBounceOffsetCount = getOffsetCount(cluster.get(1), keyspaceName, key);
             assertEquals("Witness state must survive clean shutdown via the final-tick path",
                          preBounceOffsetCount, postBounceOffsetCount);

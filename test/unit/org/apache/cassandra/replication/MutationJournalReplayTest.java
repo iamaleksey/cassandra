@@ -106,7 +106,7 @@ public class MutationJournalReplayTest
                                   for (int i = 1; i <= 10_000; i++)
                                   {
                                       MutationId id = new MutationId(100L, i, i);
-                                      Mutation mutation = mutation(i % 10, i).withMutationId(id);
+                                      Mutation mutation = mutation(i % 10, i).withMutationIdAndShardEpoch(id, Mutation.NO_SHARD_EPOCH);
                                       journal.write(id, mutation);
                                       original.add(mutation);
                                       if (i % rng.nextInt(1, 100) > 90)
@@ -156,7 +156,7 @@ public class MutationJournalReplayTest
                                   for (int i = 1; i <= 1000; i++)
                                   {
                                       MutationId id = new MutationId(100L, i, i);
-                                      Mutation mutation = mutation(i % TABLES.length, i).withMutationId(id);
+                                      Mutation mutation = mutation(i % TABLES.length, i).withMutationIdAndShardEpoch(id, Mutation.NO_SHARD_EPOCH);
                                       journal.write(id, mutation);
                                       count++;
                                       original.add(mutation);

@@ -106,7 +106,7 @@ public final class VirtualMutation implements IMutation
     }
 
     @Override
-    public IMutation withMutationId(MutationId mutationId)
+    public IMutation withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
     {
         throw new IllegalArgumentException("MutationId cannot be used for virtual mutations");
     }

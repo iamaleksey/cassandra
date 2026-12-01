@@ -35,7 +35,7 @@ public enum ReplicationType
         @Override
         public void serialize(ReplicationType t, DataOutputPlus out, Version version) throws IOException
         {
-            if (version.isBefore(Version.V9))
+            if (version.isBefore(Version.MIN_MUTATION_TRACKING_VERSION))
                 return;
 
             switch (t)
@@ -54,7 +54,7 @@ public enum ReplicationType
         @Override
         public ReplicationType deserialize(DataInputPlus in, Version version) throws IOException
         {
-            if (version.isBefore(Version.V9))
+            if (version.isBefore(Version.MIN_MUTATION_TRACKING_VERSION))
                 return untracked;
 
             byte t = in.readByte();
@@ -73,7 +73,7 @@ public enum ReplicationType
         @Override
         public long serializedSize(ReplicationType t, Version version)
         {
-            if (version.isBefore(Version.V9))
+            if (version.isBefore(Version.MIN_MUTATION_TRACKING_VERSION))
                 return 0;
             return TypeSizes.BYTE_SIZE;
         }

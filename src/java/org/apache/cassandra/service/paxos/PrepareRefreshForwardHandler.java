@@ -36,6 +36,7 @@ import org.apache.cassandra.net.MessageFlag;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
 import org.apache.cassandra.replication.MutationId;
+import org.apache.cassandra.replication.MutationIdAndShardEpoch;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.service.paxos.Commit.Committed;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
@@ -81,9 +82,11 @@ public class PrepareRefreshForwardHandler implements IVerbHandler<PrepareRefresh
             MigrationRouter.checkPaxosCommitMigration(metadata, message, message.from(),
                                                       ksName, request.commit.metadata().id, token, true);
 
-            MutationId mutationId = MutationTrackingService.instance().nextMutationId(ksName, token);
+            MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(ksName, token);
+            MutationId mutationId = idAndEpoch.id;
+            long shardEpoch = idAndEpoch.epoch;
 
-            Mutation mutationWithId = request.commit.makeMutation(mutationId);
+            Mutation mutationWithId = request.commit.makeMutation(mutationId, shardEpoch);
             Committed commitWithId = new Commit.Committed(request.commit.ballot, mutationWithId);
 
             // For tracked keyspaces, we MUST ALWAYS write to the local journal since we generated the mutation ID.
@@ -126,7 +129,7 @@ public class PrepareRefreshForwardHandler implements IVerbHandler<PrepareRefresh
 
                 if (shouldExecuteOnSelf(target))
                 {
-                    respond(message, mutationId, targetIndex, localResponse.isSupersededBy, remaining);
+                    respond(message, mutationId, shardEpoch, targetIndex, localResponse.isSupersededBy, remaining);
                     continue;
                 }
 
@@ -135,13 +138,13 @@ public class PrepareRefreshForwardHandler implements IVerbHandler<PrepareRefresh
                     @Override
                     public void onResponse(Message<PaxosPrepareRefresh.Response> response)
                     {
-                        respond(message, mutationId, targetIndex, response.payload.isSupersededBy, remaining);
+                        respond(message, mutationId, shardEpoch, targetIndex, response.payload.isSupersededBy, remaining);
                     }
 
                     @Override
                     public void onFailure(InetAddressAndPort from, RequestFailure reason)
                     {
-                        respond(message, mutationId, targetIndex, FAILED_SENTINEL, remaining);
+                        respond(message, mutationId, shardEpoch, targetIndex, FAILED_SENTINEL, remaining);
                     }
                 };
 
@@ -155,10 +158,10 @@ public class PrepareRefreshForwardHandler implements IVerbHandler<PrepareRefresh
         }
     }
 
-    private void respond(Message<?> request, MutationId mutationId, int targetIndex,
+    private void respond(Message<?> request, MutationId mutationId, long shardEpoch, int targetIndex,
                          @Nullable Ballot supersededBy, int[] remaining)
     {
-        PrepareRefreshForwardResponse payload = new PrepareRefreshForwardResponse(mutationId, targetIndex, supersededBy);
+        PrepareRefreshForwardResponse payload = new PrepareRefreshForwardResponse(mutationId, shardEpoch, targetIndex, supersededBy);
         Message<PrepareRefreshForwardResponse> response = request.responseWith(payload);
         //noinspection SynchronizationOnLocalVariableOrMethodParameter
         synchronized (remaining)

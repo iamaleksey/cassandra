@@ -96,9 +96,9 @@ public class Commit
         }
 
         @Override
-        public Proposal withMutationId(MutationId mutationId)
+        public Proposal withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
         {
-            return new Proposal(ballot, makeMutation(mutationId));
+            return new Proposal(ballot, makeMutation(mutationId, shardEpoch));
         }
     }
 
@@ -153,9 +153,9 @@ public class Commit
         }
 
         @Override
-        public Accepted withMutationId(MutationId mutationId)
+        public Accepted withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
         {
-            return new Accepted(ballot, makeMutation(mutationId));
+            return new Accepted(ballot, makeMutation(mutationId, shardEpoch));
         }
     }
 
@@ -198,9 +198,9 @@ public class Commit
         }
 
         @Override
-        public AcceptedWithTTL withMutationId(MutationId mutationId)
+        public AcceptedWithTTL withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
         {
-            return new AcceptedWithTTL(ballot, makeMutation(mutationId), localDeletionTime);
+            return new AcceptedWithTTL(ballot, makeMutation(mutationId, shardEpoch), localDeletionTime);
         }
     }
 
@@ -225,9 +225,9 @@ public class Commit
         }
 
         @Override
-        public Agreed withMutationId(MutationId mutationId)
+        public Agreed withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
         {
-            return new Agreed(ballot, makeMutation(mutationId));
+            return new Agreed(ballot, makeMutation(mutationId, shardEpoch));
         }
     }
 
@@ -274,9 +274,9 @@ public class Commit
         }
 
         @Override
-        public Committed withMutationId(MutationId mutationId)
+        public Committed withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
         {
-            return new Committed(ballot, makeMutation(mutationId));
+            return new Committed(ballot, makeMutation(mutationId, shardEpoch));
         }
     }
 
@@ -319,9 +319,9 @@ public class Commit
         }
 
         @Override
-        public CommittedWithTTL withMutationId(MutationId mutationId)
+        public CommittedWithTTL withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
         {
-            return new CommittedWithTTL(ballot, makeMutation(mutationId), localDeletionTime);
+            return new CommittedWithTTL(ballot, makeMutation(mutationId, shardEpoch), localDeletionTime);
         }
     }
 
@@ -394,7 +394,7 @@ public class Commit
     public static Commit newProposal(Ballot ballot, Mutation mutation)
     {
         PartitionUpdate update = withTimestamp(mutation.getOnlyUpdate(), ballot.unixMicros());
-        return new Commit(ballot, new Mutation(mutation.id(), update, mutation.potentialTxnConflicts()));
+        return new Commit(ballot, new Mutation(mutation.id(), mutation.shardEpoch(), update, mutation.potentialTxnConflicts()));
     }
 
     public boolean isAfter(Commit other)
@@ -432,22 +432,22 @@ public class Commit
         return mutation;
     }
 
-    public Mutation makeMutation(MutationId mutationId)
+    public Mutation makeMutation(MutationId mutationId, long shardEpoch)
     {
-        if (mutationId == null || mutation.id().equals(mutationId))
+        if (mutation.id().equals(mutationId) && mutation.shardEpoch() == shardEpoch)
             return mutation;
 
         PartitionUpdate update = mutation.getOnlyUpdate();
-        return new Mutation(mutationId, update, mutation.potentialTxnConflicts());
+        return new Mutation(mutationId, shardEpoch, update, mutation.potentialTxnConflicts());
     }
 
     /**
      * Creates a copy of this Commit with a new mutation ID.
      * Subclasses override to preserve their concrete type.
      */
-    public Commit withMutationId(MutationId mutationId)
+    public Commit withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
     {
-        return new Commit(ballot, makeMutation(mutationId));
+        return new Commit(ballot, makeMutation(mutationId, shardEpoch));
     }
 
     public DecoratedKey partitionKey()

@@ -21,11 +21,15 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
+
+import com.google.common.collect.ImmutableMap;
 
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -35,12 +39,15 @@ import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.UnknownShardException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.repair.RepairJobDesc;
 import org.apache.cassandra.repair.SharedContext;
@@ -48,8 +55,11 @@ import org.apache.cassandra.repair.SymmetricRemoteSyncTask;
 import org.apache.cassandra.repair.SyncTask;
 import org.apache.cassandra.repair.SyncTasks;
 import org.apache.cassandra.replication.MutationTrackingService.KeyspaceShards;
+import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
+import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.ReplicationType;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableId;
@@ -61,9 +71,12 @@ import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.replication.MutationTrackingService.TestAccess.createTestKeyspaceShards;
 import static org.apache.cassandra.replication.MutationTrackingService.TestAccess.setKeyspaceShardsUnsafe;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class MutationTrackingServiceTest
@@ -256,6 +269,47 @@ public class MutationTrackingServiceTest
     }
 
     @Test
+    public void testAlignToShardBoundariesOnlyUsesActiveShards()
+    {
+        MutationTrackingService service = MutationTrackingService.TestAccess.create();
+
+        AtomicInteger hostLogId = new AtomicInteger(0);
+        LongSupplier logId = () -> CoordinatorLogId.asLong(1, hostLogId.getAndIncrement());
+        Participants participants = new Participants(List.of(1));
+
+        Shard sealed = shard(1L, range("a", "z"), participants, logId, ShardState.SEALED);
+        Shard sealing = shard(2L, range("a", "m"), participants, logId, ShardState.SEALING);
+        Shard disabled = shard(2L, range("m", "z"), participants, logId, ShardState.DISABLED);
+        Shard activeLeft = shard(3L, range("a", "m"), participants, logId, ShardState.ACTIVE);
+        Shard activeRight = shard(3L, range("m", "z"), participants, logId, ShardState.ACTIVE);
+
+        KeyspaceShards shards = createTestKeyspaceShards(TEST_KEYSPACE, List.of(sealed, sealing, disabled, activeLeft, activeRight));
+        setKeyspaceShardsUnsafe(service, TEST_KEYSPACE, shards);
+
+        List<SyncTask> inputTasks = Collections.singletonList(createSyncTask(range("d", "s")));
+        SyncTasks result = service.alignToShardBoundaries(Keyspace.open(TEST_KEYSPACE), inputTasks);
+
+        List<SyncTasks.ShardedSyncTask> sharded = new ArrayList<>();
+        result.apply(sharded::add);
+        assertEquals(2, sharded.size());
+
+        Set<Range<Token>> allRanges = new HashSet<>();
+        for (SyncTasks.ShardedSyncTask task : sharded)
+        {
+            assertEquals(3L, task.sinceEpoch);
+            allRanges.addAll(task.task.rangesToSync);
+        }
+        assertEquals(Set.of(range("d", "m"), range("m", "s")), allRanges);
+    }
+
+    private static Shard shard(long sinceEpoch, Range<Token> range, Participants participants, LongSupplier logId, ShardState state)
+    {
+        Shard shard = new Shard(1, TEST_KEYSPACE, sinceEpoch, range, participants, logId, (s, l) -> {});
+        shard.setState(state);
+        return shard;
+    }
+
+    @Test
     public void testOffsetsForAKeyspaceThatNoLongerExistsAreDropped()
     {
         String dropped = "keyspace_this_node_drops";
@@ -263,22 +317,350 @@ public class MutationTrackingServiceTest
 
         MutationTrackingService service = MutationTrackingService.TestAccess.create();
         ClusterMetadata created = ClusterMetadata.current();
-        MutationTrackingService.TestAccess.onNewClusterMetadata(service, null, created);
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, created);
         assertNotNull(MutationTrackingService.TestAccess.getKeyspaceShards(service, dropped));
         assertTrue(MutationTrackingService.TestAccess.countLogsFor(service, dropped) > 0);
 
         SchemaTestUtil.dropKeyspaceIfExist(dropped, true);
         ClusterMetadata afterDrop = ClusterMetadata.current();
-        MutationTrackingService.TestAccess.onNewClusterMetadata(service, created, afterDrop);
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, afterDrop);
 
         CoordinatorLogId logId = CoordinatorLogId.fromLong(CoordinatorLogId.asLong(1, 1));
         Offsets.Immutable offsets = new Offsets.Immutable(logId, new int[]{ 1, 1 });
         Range<Token> range = range("a", "z");
 
-        service.updateReplicatedOffsets(dropped, 1L, range, new Participants(List.of(1)), Collections.singletonList(offsets), true, REMOTE);
+        service.updateReplicatedOffsets(dropped, 1L, range, Collections.singletonList(offsets), true, REMOTE);
 
         assertNull(MutationTrackingService.TestAccess.getKeyspaceShards(service, dropped));
         assertEquals(0, MutationTrackingService.TestAccess.countLogsFor(service, dropped));
+    }
+
+    @Test
+    public void testExistingShardFollowsTCMFromActiveToSealingToSealed()
+    {
+        String ks = "mirror_sealing_ks";
+        Participants participants = localParticipants();
+        MutationTrackingService service = startedService();
+
+        ClusterMetadata base = ClusterMetadata.current();
+        long e1 = base.nextEpoch().getEpoch();
+        ShardKey original = new ShardKey(range("a", "z"), e1);
+        ClusterMetadata m1 = withShards(base, ks, Map.of(original, new ShardValue(participants)));
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, m1);
+
+        Shard shard = shard(service, ks, original);
+        assertEquals(ShardState.ACTIVE, shard.state());
+        assertNotNull(shard.currentLocalLog());
+        Set<CoordinatorLogId> originalLogs = logIds(shard);
+        assertIndexed(service, shard);
+
+        long e2 = m1.nextEpoch().getEpoch();
+        ShardKey left = new ShardKey(range("a", "m"), e2);
+        ShardKey right = new ShardKey(range("m", "z"), e2);
+        ShardValue sealing = new ShardValue(participants).asSealing(e2);
+        ClusterMetadata m2 = withShards(m1, ks, Map.of(original, sealing,
+                                                       left, new ShardValue(participants),
+                                                       right, new ShardValue(participants)));
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, m2);
+
+        assertSame(shard, shard(service, ks, original));
+        assertEquals(ShardState.SEALING, shard.state());
+        assertTrue(shard.isDrained());
+        assertEquals(originalLogs, logIds(shard));
+        assertIndexed(service, shard);
+
+        Shard leftShard = shard(service, ks, left);
+        Shard rightShard = shard(service, ks, right);
+        assertEquals(ShardState.ACTIVE, leftShard.state());
+        assertEquals(ShardState.ACTIVE, rightShard.state());
+        assertIndexed(service, leftShard);
+        assertIndexed(service, rightShard);
+
+        MutationId id = service.nextMutationId(ks, tk("c")).id;
+        assertSame(leftShard, service.getShard(id.asLogId()));
+        service.completeLocalWrite(id);
+
+        long e3 = m2.nextEpoch().getEpoch();
+        ClusterMetadata m3 = withShards(m2, ks, Map.of(original, sealing.asSealed(e3),
+                                                       left, new ShardValue(participants),
+                                                       right, new ShardValue(participants)));
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, m3);
+
+        assertSame(shard, shard(service, ks, original));
+        assertTrue(shard.isSealed());
+        assertEquals(originalLogs, logIds(shard));
+        assertIndexed(service, shard);
+
+        assertSame(leftShard, shard(service, ks, left));
+        assertSame(rightShard, shard(service, ks, right));
+        assertIndexed(service, leftShard);
+        assertIndexed(service, rightShard);
+
+        assertEquals(originalLogs.size() + logIds(leftShard).size() + logIds(rightShard).size(),
+                     MutationTrackingService.TestAccess.countLogsFor(service, ks));
+    }
+
+    @Test
+    public void testNextMutationIdAttachesShardEpochOnlyOnV2()
+    {
+        String ks = "next_id_shard_epoch_ks";
+        MutationTrackingService service = startedService();
+
+        ClusterMetadata base = ClusterMetadata.current();
+        long e1 = base.nextEpoch().getEpoch();
+        ShardKey key = new ShardKey(range("a", "z"), e1);
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, withShards(base, ks, Map.of(key, new ShardValue(localParticipants()))));
+
+        Version original = Version.getClusterSafeVersion();
+        try
+        {
+            Version.setClusterSafeVersion(Version.V1);
+            MutationIdAndShardEpoch onV1 = service.nextMutationId(ks, tk("c"));
+            service.completeLocalWrite(onV1.id);
+            assertEquals(Mutation.NO_SHARD_EPOCH, onV1.epoch);
+
+            Version.setClusterSafeVersion(Version.V2);
+            MutationIdAndShardEpoch onV2 = service.nextMutationId(ks, tk("c"));
+            service.completeLocalWrite(onV2.id);
+            assertEquals(e1, onV2.epoch);
+        }
+        finally
+        {
+            Version.setClusterSafeVersion(original);
+        }
+    }
+
+    @Test
+    public void testPrepareWriteResolvesUnknownLogByShardEpoch()
+    {
+        int localId = ClusterMetadata.current().myNodeId().id();
+        int remoteId = localId + 1;
+        Participants participants = new Participants(List.of(localId, remoteId));
+        MutationTrackingService service = startedService();
+
+        ClusterMetadata base = ClusterMetadata.current();
+        long e1 = base.nextEpoch().getEpoch();
+        long e2 = e1 + 1;
+        ShardKey older = new ShardKey(range("a", "z"), e1);
+        ShardKey newer = new ShardKey(range("a", "m"), e2);
+        ClusterMetadata m = withShards(base, TEST_KEYSPACE, Map.of(older, new ShardValue(participants),
+                                                                    newer, new ShardValue(participants)));
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, m);
+        Shard olderShard = shard(service, TEST_KEYSPACE, older);
+        Shard newerShard = shard(service, TEST_KEYSPACE, newer);
+
+        MutationId olderId = remoteMutationId(remoteId, 1);
+        Mutation toOlder = mutation("c").withMutationIdAndShardEpoch(olderId, e1);
+        MutationTrackingService.TrackedWrite write = service.prepareWrite(toOlder);
+        assertTrue(write.start());
+        write.finish();
+        assertSame(olderShard, service.getShard(olderId.asLogId()));
+        assertTrue(logIds(olderShard).contains(olderId.asLogId()));
+        assertFalse(logIds(newerShard).contains(olderId.asLogId()));
+
+        MutationId newerId = remoteMutationId(remoteId, 2);
+        Mutation toNewer = mutation("c").withMutationIdAndShardEpoch(newerId, e2);
+        write = service.prepareWrite(toNewer);
+        assertTrue(write.start());
+        write.finish();
+        assertSame(newerShard, service.getShard(newerId.asLogId()));
+
+        MutationId knownLog = new MutationId(olderId.logId(), MutationId.sequenceId(2, 0));
+        write = service.prepareWrite(mutation("c").withMutationIdAndShardEpoch(knownLog, Mutation.NO_SHARD_EPOCH));
+        assertTrue(write.start());
+        write.finish();
+        assertSame(olderShard, service.getShard(knownLog.asLogId()));
+    }
+
+    @Test
+    public void testPrepareWriteRejectsUnresolvableUnknownLog()
+    {
+        int localId = ClusterMetadata.current().myNodeId().id();
+        int remoteId = localId + 1;
+        Participants participants = new Participants(List.of(localId, remoteId));
+        MutationTrackingService service = startedService();
+
+        ClusterMetadata base = ClusterMetadata.current();
+        long e1 = base.nextEpoch().getEpoch();
+        ShardKey key = new ShardKey(range("a", "m"), e1);
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, withShards(base, TEST_KEYSPACE, Map.of(key, new ShardValue(participants))));
+        Shard shard = shard(service, TEST_KEYSPACE, key);
+        Set<CoordinatorLogId> logsBefore = logIds(shard);
+
+        Mutation withoutEpoch = mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 1), Mutation.NO_SHARD_EPOCH);
+        assertThatThrownBy(() -> service.prepareWrite(withoutEpoch)).isInstanceOf(UnknownShardException.class);
+
+        Mutation unknownEpoch = mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 2), e1 + 1);
+        assertThatThrownBy(() -> service.prepareWrite(unknownEpoch)).isInstanceOf(UnknownShardException.class);
+
+        Mutation outsideRange = mutation("p").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 3), e1);
+        assertThatThrownBy(() -> service.prepareWrite(outsideRange)).isInstanceOf(UnknownShardException.class);
+
+        assertEquals(logsBefore, logIds(shard));
+    }
+
+    @Test
+    public void testPrepareReplayResolvesUnknownLogByShardEpoch()
+    {
+        int localId = ClusterMetadata.current().myNodeId().id();
+        int remoteId = localId + 1;
+        Participants participants = new Participants(List.of(localId, remoteId));
+        MutationTrackingService service = startedService();
+
+        ClusterMetadata base = ClusterMetadata.current();
+        long e1 = base.nextEpoch().getEpoch();
+        ShardKey key = new ShardKey(range("a", "m"), e1);
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, withShards(base, TEST_KEYSPACE, Map.of(key, new ShardValue(participants))));
+        Shard shard = shard(service, TEST_KEYSPACE, key);
+
+        assertNull(service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 1), Mutation.NO_SHARD_EPOCH)));
+        assertNull(service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 2), e1 + 1)));
+
+        MutationId id = remoteMutationId(remoteId, 3);
+        MutationTrackingService.TrackedWrite write = service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(id, e1));
+        assertNotNull(write);
+        assertTrue(write.start());
+        write.finish();
+        assertSame(shard, service.getShard(id.asLogId()));
+    }
+
+    @Test
+    public void testUnknownLogDoesNotOutliveShardDroppedBetweenPrepareAndStart()
+    {
+        int localId = ClusterMetadata.current().myNodeId().id();
+        int remoteId = localId + 1;
+        Participants participants = new Participants(List.of(localId, remoteId));
+        MutationTrackingService service = startedService();
+
+        ClusterMetadata base = ClusterMetadata.current();
+        long e1 = base.nextEpoch().getEpoch();
+        ShardKey key = new ShardKey(range("a", "m"), e1);
+        ClusterMetadata m1 = withShards(base, TEST_KEYSPACE, Map.of(key, new ShardValue(participants)));
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, m1);
+        Shard shard = shard(service, TEST_KEYSPACE, key);
+
+        MutationId id = remoteMutationId(remoteId, 1);
+        MutationTrackingService.TrackedWrite write = service.prepareWrite(mutation("c").withMutationIdAndShardEpoch(id, e1));
+        assertSame(shard, service.getShard(id.asLogId()));
+
+        MutationTrackingShards dropped = new MutationTrackingShards(m1.mutationTrackingShards.lastModified, ImmutableMap.of());
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, m1.transformer().with(dropped).build().metadata);
+        assertNull(MutationTrackingService.TestAccess.getKeyspaceShards(service, TEST_KEYSPACE));
+        assertEquals(0, MutationTrackingService.TestAccess.countLogsFor(service, TEST_KEYSPACE));
+
+        assertTrue(write.start());
+        write.finish();
+        assertEquals(0, MutationTrackingService.TestAccess.countLogsFor(service, TEST_KEYSPACE));
+    }
+
+    @Test
+    public void testHasAppliedShardsAcrossEpochsThatDoNotChangeShards()
+    {
+        String ks = "mirror_applied_ks";
+        Participants participants = localParticipants();
+        MutationTrackingService service = startedService();
+
+        ClusterMetadata base = ClusterMetadata.current();
+        ShardKey key = new ShardKey(range("a", "z"), base.nextEpoch().getEpoch());
+        ClusterMetadata m1 = withShards(base, ks, Map.of(key, new ShardValue(participants)));
+        assertEquals(m1.epoch, m1.mutationTrackingShards.lastModified);
+
+        assertFalse(service.hasAppliedShards(m1.epoch));
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, m1);
+        assertTrue(service.hasAppliedShards(m1.epoch));
+
+        KeyspaceShards applied = MutationTrackingService.TestAccess.getKeyspaceShards(service, ks);
+        int hostLogId = MutationTrackingService.TestAccess.getPrevHostLogId(service);
+
+        ClusterMetadata m2 = m1.transformer().build().metadata;
+        ClusterMetadata m3 = m2.transformer().build().metadata;
+        assertSame(m1.mutationTrackingShards, m3.mutationTrackingShards);
+
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, m2);
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, m3);
+        assertTrue(service.hasAppliedShards(m1.epoch));
+        assertSame(applied, MutationTrackingService.TestAccess.getKeyspaceShards(service, ks));
+        assertEquals(hostLogId, MutationTrackingService.TestAccess.getPrevHostLogId(service));
+
+        ClusterMetadata m4 = withShards(m3, ks, Map.of(key, new ShardValue(participants).asSealing(m3.nextEpoch().getEpoch())));
+        assertEquals(m4.epoch, m4.mutationTrackingShards.lastModified);
+        assertFalse(service.hasAppliedShards(m4.epoch));
+
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, m4);
+        assertTrue(service.hasAppliedShards(m1.epoch));
+        assertTrue(service.hasAppliedShards(m4.epoch));
+        assertEquals(ShardState.SEALING, shard(service, ks, key).state());
+
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, m1);
+        assertTrue(service.hasAppliedShards(m4.epoch));
+        assertEquals(ShardState.SEALING, shard(service, ks, key).state());
+    }
+
+    @Test
+    public void testRestartRebuildsNonActiveShardsFromTCMWithoutPrimaryLogs()
+    {
+        String ks = "mirror_restart_ks";
+        Participants participants = localParticipants();
+        ShardValue active = new ShardValue(participants);
+
+        ClusterMetadata base = ClusterMetadata.current();
+        long e1 = base.nextEpoch().getEpoch();
+        ShardKey toSeal = new ShardKey(range("a", "f"), e1);
+        ShardKey toBeSealing = new ShardKey(range("f", "l"), e1);
+        ShardKey toDisable = new ShardKey(range("l", "r"), e1);
+        ShardKey stillActive = new ShardKey(range("r", "z"), e1);
+        List<ShardKey> keys = List.of(toSeal, toBeSealing, toDisable, stillActive);
+
+        MutationTrackingService beforeRestart = startedService();
+        ClusterMetadata m1 = withShards(base, ks, Map.of(toSeal, active, toBeSealing, active, toDisable, active, stillActive, active));
+        MutationTrackingService.TestAccess.onNewClusterMetadata(beforeRestart, m1);
+
+        Map<ShardKey, Set<CoordinatorLogId>> persistedLogs = new HashMap<>();
+        for (ShardKey key : keys)
+        {
+            Shard shard = shard(beforeRestart, ks, key);
+            assertNotNull(shard.currentLocalLog());
+            persistedLogs.put(key, logIds(shard));
+        }
+
+        long e2 = m1.nextEpoch().getEpoch();
+        ClusterMetadata m2 = withShards(m1, ks, Map.of(toSeal, active.asSealing(e2),
+                                                       toBeSealing, active,
+                                                       toDisable, active,
+                                                       stillActive, active));
+        long e3 = m2.nextEpoch().getEpoch();
+        ClusterMetadata m3 = withShards(m2, ks, Map.of(toSeal, active.asSealing(e2).asSealed(e3),
+                                                       toBeSealing, active.asSealing(e3),
+                                                       toDisable, active.asDisabled(),
+                                                       stillActive, active));
+
+        MutationTrackingService afterRestart = startedService();
+        int hostLogIdAtRestart = MutationTrackingService.TestAccess.getPrevHostLogId(afterRestart);
+        MutationTrackingService.TestAccess.onNewClusterMetadata(afterRestart, m3);
+        assertTrue(afterRestart.hasAppliedShards(m3.epoch));
+
+        Map<ShardKey, ShardState> expectedStates = Map.of(toSeal, ShardState.SEALED,
+                                                          toBeSealing, ShardState.SEALING,
+                                                          toDisable, ShardState.DISABLED);
+        expectedStates.forEach((key, state) -> {
+            Shard shard = shard(afterRestart, ks, key);
+            assertEquals(state, shard.state());
+            assertNull(shard.currentLocalLog());
+            assertEquals(persistedLogs.get(key), logIds(shard));
+            assertIndexed(afterRestart, shard);
+        });
+
+        Shard activeShard = shard(afterRestart, ks, stillActive);
+        assertEquals(ShardState.ACTIVE, activeShard.state());
+        assertNotNull(activeShard.currentLocalLog());
+        assertEquals(hostLogIdAtRestart + 1, activeShard.currentLocalLog().logId.hostLogId);
+        Set<CoordinatorLogId> expectedActiveLogs = new HashSet<>(persistedLogs.get(stillActive));
+        expectedActiveLogs.add(activeShard.currentLocalLog().logId);
+        assertEquals(expectedActiveLogs, logIds(activeShard));
+        assertIndexed(afterRestart, activeShard);
+
+        // only the ACTIVE shard allocated a new local log
+        assertEquals(hostLogIdAtRestart + 1, MutationTrackingService.TestAccess.getPrevHostLogId(afterRestart));
     }
 
     /**
@@ -331,7 +713,7 @@ public class MutationTrackingServiceTest
         setKeyspaceShardsUnsafe(service, TEST_KEYSPACE, shards);
 
         // Shard was created with localNodeId 1 as participant. Node 2 is not a participant.
-        Shard shard = shards.get(range("a", "m"), Epoch.EMPTY.getEpoch());
+        Shard shard = shards.get(range("a", "m"), Epoch.FIRST.getEpoch());
         CoordinatorLog log = shard.currentLocalLog();
         Offsets offsets = new Offsets.Mutable(log.logId);
 
@@ -481,9 +863,64 @@ public class MutationTrackingServiceTest
         assertEquals(70, MutationTrackingService.loadHostLogIdFromSystemTable());
     }
 
+    private static Mutation mutation(String key)
+    {
+        return new RowUpdateBuilder(Schema.instance.getTableMetadata(TEST_KEYSPACE, TEST_TABLE), 0, key)
+               .clustering("c")
+               .add("val", "v")
+               .build();
+    }
+
+    private static MutationId remoteMutationId(int hostId, int hostLogId)
+    {
+        return new MutationId(CoordinatorLogId.asLong(hostId, hostLogId), MutationId.sequenceId(1, 0));
+    }
+
     private static Token tk(String key)
     {
         return new ByteOrderedPartitioner.BytesToken(ByteBufferUtil.bytes(key));
+    }
+
+    private static MutationTrackingService startedService()
+    {
+        MutationTrackingService service = MutationTrackingService.TestAccess.createUnloaded();
+        MutationTrackingService.TestAccess.initHostLogId(service, ClusterMetadata.current());
+        return service;
+    }
+
+    private static Participants localParticipants()
+    {
+        return new Participants(List.of(ClusterMetadata.current().myNodeId().id()));
+    }
+
+    private static ClusterMetadata withShards(ClusterMetadata prev, String keyspace, Map<ShardKey, ShardValue> shards)
+    {
+        MutationTrackingShards updated =
+            new MutationTrackingShards(prev.mutationTrackingShards.lastModified, ImmutableMap.of(keyspace, ImmutableMap.copyOf(shards)));
+        return prev.transformer().with(updated).build().metadata;
+    }
+
+    private static Shard shard(MutationTrackingService service, String keyspace, ShardKey key)
+    {
+        KeyspaceShards shards = MutationTrackingService.TestAccess.getKeyspaceShards(service, keyspace);
+        assertNotNull(shards);
+        Shard shard = shards.get(key.range, key.sinceEpoch);
+        assertNotNull("missing shard " + key, shard);
+        return shard;
+    }
+
+    private static Set<CoordinatorLogId> logIds(Shard shard)
+    {
+        Set<CoordinatorLogId> ids = new HashSet<>();
+        shard.forEachLog(log -> ids.add(log.logId));
+        return ids;
+    }
+
+    private static void assertIndexed(MutationTrackingService service, Shard shard)
+    {
+        assertFalse(logIds(shard).isEmpty());
+        for (CoordinatorLogId logId : logIds(shard))
+            assertSame("log " + logId + " should resolve to " + shard, shard, service.getShard(logId));
     }
 
     private static Range<Token> range(String left, String right)

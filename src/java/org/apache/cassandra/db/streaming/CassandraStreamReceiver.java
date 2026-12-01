@@ -136,6 +136,7 @@ public class CassandraStreamReceiver implements StreamReceiver
             case BOOTSTRAP:             // bootstrap + replace
             case DECOMMISSION:          // unbootstrap
             case RESTORE_REPLICA_COUNT: // removenode
+            case RELOCATION:            // move
                 return cfs.metadata().replicationType().isTracked();
             default:
                 return false;
@@ -365,6 +366,7 @@ public class CassandraStreamReceiver implements StreamReceiver
                     case BOOTSTRAP:             // bootstrap + replace
                     case DECOMMISSION:          // unbootstrap
                     case RESTORE_REPLICA_COUNT: // removenode
+                    case RELOCATION:            // move
                         cfs.addSSTablesForTopologyChange(readers);
                         break;
                     default:

@@ -47,10 +47,13 @@ import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.replication.MutationId;
+import org.apache.cassandra.replication.MutationIdAndShardEpoch;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.service.paxos.Paxos.Participants;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.ConditionAsConsumer;
@@ -151,9 +154,9 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
             if (commit.mutation.id().isNone())
             {
                 Token token = commit.partitionKey().getToken();
-                MutationId mutationId = MutationTrackingService.instance().nextMutationId(commit.metadata().keyspace, token);
+                MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(commit.metadata().keyspace, token);
                 allocatedMutationId = true;
-                Mutation mutationWithId = commit.makeMutation(mutationId);
+                Mutation mutationWithId = commit.makeMutation(idAndEpoch.id, idAndEpoch.epoch);
                 commitToUse = new Commit.Agreed(commit.ballot, mutationWithId);
             }
 
@@ -175,7 +178,7 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
                         commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
             Tracing.trace("Stripping mutation ID {} from PaxosCommit for {}.{} partition {} - keyspace migrated to untracked",
                           commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
-            commitToUse = commit.withMutationId(MutationId.none());
+            commitToUse = commit.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
         }
 
         this.tracked = isTracked;
@@ -529,10 +532,14 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
             ClusterMetadata metadata = ClusterMetadata.current();
 
             boolean coordinatorSaysTracked = !agreed.mutation.id().isNone();
-            MigrationRouter.checkPaxosCommitMigration(metadata, message, message.from(),
-                                                      agreed.metadata().keyspace, agreed.metadata().id,
-                                                      agreed.partitionKey().getToken(),
-                                                      coordinatorSaysTracked);
+            metadata = MigrationRouter.checkPaxosCommitMigration(metadata, message, message.from(),
+                                                                 agreed.metadata().keyspace, agreed.metadata().id,
+                                                                 agreed.partitionKey().getToken(),
+                                                                 coordinatorSaysTracked);
+
+            Epoch awaitAtLeast = Epoch.max(message.epoch(), Epoch.create(agreed.mutation.shardEpoch()));
+            if (awaitAtLeast.isAfter(metadata.epoch))
+                ClusterMetadataService.instance().fetchLogFromPeerOrCMSAsync(metadata, message.from(), awaitAtLeast);
 
             NoPayload response = execute(message.payload);
             // NOTE: for correctness, this must be our last action, so that we cannot throw an error and send both a response and a failure response

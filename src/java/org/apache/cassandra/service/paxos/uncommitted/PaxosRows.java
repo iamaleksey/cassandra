@@ -34,6 +34,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.db.marshal.ValueAccessor;
@@ -75,6 +76,7 @@ public class PaxosRows
     private static final ColumnMetadata COMMIT_UPDATE = paxosColumn("most_recent_commit", BytesType.instance);
     private static final ColumnMetadata COMMIT_VERSION = paxosColumn("most_recent_commit_version", Int32Type.instance);
     private static final ColumnMetadata COMMIT_MUTATION_ID = paxosColumn("most_recent_commit_mutation_id", BytesType.instance);
+    private static final ColumnMetadata COMMIT_SHARD_EPOCH = paxosColumn("most_recent_commit_shard_epoch", LongType.instance);
 
     private PaxosRows() {}
 
@@ -125,7 +127,8 @@ public class PaxosRows
 
         // Read mutation ID if present
         MutationId mutationId = getMutationId(row);
-        Mutation mutation = new Mutation(mutationId, update, PotentialTxnConflicts.ALLOW);
+        long shardEpoch = mutationId.isNone() ? Mutation.NO_SHARD_EPOCH : getShardEpoch(row);
+        Mutation mutation = new Mutation(mutationId, shardEpoch, update, PotentialTxnConflicts.ALLOW);
 
         if (overrideTtlSeconds > 0) return new CommittedWithTTL(ballot, mutation, TimeUnit.MICROSECONDS.toSeconds(ballotCell.timestamp()) + overrideTtlSeconds);
         else if (ballotCell.isExpiring()) return new CommittedWithTTL(ballot, mutation, ballotCell.localDeletionTime());
@@ -138,6 +141,14 @@ public class PaxosRows
         if (cell == null)
             return MutationId.none();
         return MutationId.fromByteBuffer(cell.buffer());
+    }
+
+    private static long getShardEpoch(Row row)
+    {
+        Cell cell = row.getCell(COMMIT_SHARD_EPOCH);
+        if (cell == null)
+            return Mutation.NO_SHARD_EPOCH;
+        return LongType.instance.compose(cell.value(), cell.accessor());
     }
 
     public static TableId getTableId(Row row)

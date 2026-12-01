@@ -17,18 +17,20 @@
  */
 package org.apache.cassandra.replication;
 
-import org.apache.cassandra.dht.Range;
-import org.apache.cassandra.dht.Token;
-
-public class UnknownShardException extends IllegalStateException
+public final class MutationIdAndShardEpoch
 {
-    public UnknownShardException(Token token, String keyspace)
+    public final MutationId id;
+    public final long epoch;
+
+    MutationIdAndShardEpoch(MutationId id, long epoch)
     {
-        super(String.format("Could not find token %s in shards for keyspace %s", token, keyspace));
+        this.id = id;
+        this.epoch = epoch;
     }
 
-    public UnknownShardException(Range<Token> range, String keyspace)
+    @Override
+    public String toString()
     {
-        super(String.format("Could not find range %s in shards for keyspace %s", range, keyspace));
+        return id + "@" + epoch;
     }
 }
