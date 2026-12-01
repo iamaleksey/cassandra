@@ -75,11 +75,13 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
  * Sealing {@link Shard}s once a topology change obsoletes them.
  *
  * Happy Path Sequence:
- * 1. Bring every participant up to (at least) this seal's epoch and fence allocation, so that everyone
- *    stops writing to the old shards; then wait until all in-progress mutations have been done.
+ * 1. The transformation that supersedes the shards marks them SEALING in cluster metadata, which fences
+ *    id allocation on each participant once it has mirrored that epoch. Wait until every participant
+ *    has done so, so that everyone stops writing to the old shards; then wait until all in-progress
+ *    mutations have been done.
  * 2. Same for tracked transfers
  * 3. Wait until all participating replicas have reconciled the union of their witnessed ids
- * 4. Mark the shard as fully sealed
+ * 4. Mark the shard as fully sealed by committing MARK_SHARDS_SEALED (SEALING -> SEALED)
  * 5. Stop including the shard in mutation summaries for read requests.
  *
  * Unhappy Path Sequence (not yet implemented):
@@ -100,6 +102,14 @@ public final class SealingCoordinator
      * remain unchanged, and only read placements change, are skipped
      * here as irrelevant to sharding / sealing.
      *
+     * Every transformation that changes write placements atomically adds
+     * new ACTIVE shards (+) and marks the ACTIVE shards they supersede as
+     * SEALING. Before the sequence proceeds with its next step, the shards
+     * marked SEALING by the previous step get drained and reconciled, then
+     * transitioned to SEALED by a MARK_SHARDS_SEALED commit. Shards that
+     * transitioned to SEALING or SEALED at a given step are marked with >.
+     * Epochs below assume no unrelated commits are interleaved.
+     *
      * There is a tracked keyspace with RF=3.
      * A node n35 with token=35 is added in the middle of the ring.
      *
@@ -113,65 +123,74 @@ public final class SealingCoordinator
      *
      *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
      *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
+     *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e1
      *    + (30,35] | {n40,n50,n60}     | e1 | ACTIVE
      *    + (35,40] | {n40,n50,n60}     | e1 | ACTIVE
      *
-     * 3. START_JOIN at e2:
+     * 3. MARK_SHARDS_SEALED at e2, before committing START_JOIN:
      *
      *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *    + (10,20] | {n20,n30,n35,n40} | e2 | ACTIVE
      *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *    + (20,30] | {n30,n35,n40,n50} | e2 | ACTIVE
-     *    S (30,40] | {n40,n50,n60}     | e0 | SEALED
+     *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
      *      (30,35] | {n40,n50,n60}     | e1 | ACTIVE
-     *    + (30,35] | {n35,n40,n50,n60} | e2 | ACTIVE
      *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
      *
-     * 4. MID_JOIN at e3 [*]:
+     * 4. START_JOIN at e3:
      *
-     *    S (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n35,n40} | e2 | ACTIVE
-     *    S (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n35,n40,n50} | e2 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *    S (30,35] | {n40,n50,n60}     | e1 | SEALED
-     *      (30,35] | {n35,n40,n50,n60} | e2 | ACTIVE
+     *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e3
+     *    + (10,20] | {n20,n30,n35,n40} | e3 | ACTIVE
+     *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e3
+     *    + (20,30] | {n30,n35,n40,n50} | e3 | ACTIVE
+     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+     *    > (30,35] | {n40,n50,n60}     | e1 | SEALING@e3
+     *    + (30,35] | {n35,n40,n50,n60} | e3 | ACTIVE
      *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
      *
-     * 5. FINISH_JOIN at e4:
+     * 5. MARK_SHARDS_SEALED at e4, before streaming [*]:
      *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n35,n40} | e2 | ACTIVE
-     *    + (10,20] | {n20,n30,n35}     | e4 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n35,n40,n50} | e2 | ACTIVE
-     *    + (20,30] | {n30,n35,n40}     | e4 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,35] | {n40,n50,n60}     | e1 | SEALED
-     *      (30,35] | {n35,n40,n50,n60} | e2 | ACTIVE
-     *    + (30,35] | {n35,n40,n50}     | e4 | ACTIVE
+     *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
+     *      (10,20] | {n20,n30,n35,n40} | e3 | ACTIVE
+     *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
+     *      (20,30] | {n30,n35,n40,n50} | e3 | ACTIVE
+     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+     *    > (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
+     *      (30,35] | {n35,n40,n50,n60} | e3 | ACTIVE
      *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
      *
-     * 6. RETIRE_SINGLE_NODE_SEQUENCE:
+     * 6. FINISH_JOIN at e6 (MID_JOIN at e5 is not shown since it only affects read placements):
      *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *    S (10,20] | {n20,n30,n35,n40} | e2 | SEALED
-     *      (10,20] | {n20,n30,n35}     | e4 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *    S (20,30] | {n30,n35,n40,n50} | e2 | SEALED
-     *      (20,30] | {n30,n35,n40}     | e4 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,35] | {n40,n50,n60}     | e1 | SEALED
-     *    S (30,35] | {n35,n40,n50,n60} | e2 | SEALED
-     *      (30,35] | {n35,n40,n50}     | e4 | ACTIVE
+     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
+     *    > (10,20] | {n20,n30,n35,n40} | e3 | SEALING@e6
+     *    + (10,20] | {n20,n30,n35}     | e6 | ACTIVE
+     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
+     *    > (20,30] | {n30,n35,n40,n50} | e3 | SEALING@e6
+     *    + (20,30] | {n30,n35,n40}     | e6 | ACTIVE
+     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+     *      (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
+     *    > (30,35] | {n35,n40,n50,n60} | e3 | SEALING@e6
+     *    + (30,35] | {n35,n40,n50}     | e6 | ACTIVE
+     *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+     *
+     * 7. MARK_SHARDS_SEALED at e7, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e8):
+     *
+     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
+     *    > (10,20] | {n20,n30,n35,n40} | e3 | SEALED@e7
+     *      (10,20] | {n20,n30,n35}     | e6 | ACTIVE
+     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
+     *    > (20,30] | {n30,n35,n40,n50} | e3 | SEALED@e7
+     *      (20,30] | {n30,n35,n40}     | e6 | ACTIVE
+     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+     *      (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
+     *    > (30,35] | {n35,n40,n50,n60} | e3 | SEALED@e7
+     *      (30,35] | {n35,n40,n50}     | e6 | ACTIVE
      *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
      *
      * [*] At this stage, after sealing the shards, we stream the sstables.
      * All the offsets belonging to these sealed shards get stripped from
      * stats component of streamed sstables. Otherwise, the new node
      * won't be able to compact them or mark them as reconciled/repaired -
-     * it is rightfully unaware of the sealed shards.
+     * it was never a participant of the sealed shards, so while they are
+     * present in cluster metadata, it holds no local state for them.
      */
 
     /**
@@ -206,60 +225,65 @@ public final class SealingCoordinator
      * There is a tracked keyspace with RF=3.
      * Node n40 is dead, and is being replaced with $n40.
      *
+     * Notation and sealing mechanics are the same as in the BOOTSTRAP
+     * diagram above; the dead node n40 does not participate in sealing.
+     *
      * 1. Initial state at e0:
      *
      *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
      *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
      *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
      *
-     * 2. START_REPLACE at e1:
+     * 2. START_REPLACE at e2 (PREPARE_REPLACE at e1 is not shown since it doesn't affect placements):
      *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *    + (10,20] | {n20,n30,n40,$n40}| e1 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *    + (20,30] | {n30,n40,$n40,n50}| e1 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *    + (30,40] | {n40,$n40,n50,n60}| e1 | ACTIVE
+     *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e2
+     *    + (10,20] | {n20,n30,n40,$n40}| e2 | ACTIVE
+     *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e2
+     *    + (20,30] | {n30,n40,$n40,n50}| e2 | ACTIVE
+     *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e2
+     *    + (30,40] | {n40,$n40,n50,n60}| e2 | ACTIVE
      *
-     * 3. MID_REPLACE at e2 [*]:
+     * 3. MARK_SHARDS_SEALED at e3, before streaming [*]:
      *
-     *    S (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n40,$n40}| e1 | ACTIVE
-     *    S (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n40,$n40,n50}| e1 | ACTIVE
-     *    S (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,40] | {n40,$n40,n50,n60}| e1 | ACTIVE
+     *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+     *      (10,20] | {n20,n30,n40,$n40}| e2 | ACTIVE
+     *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+     *      (20,30] | {n30,n40,$n40,n50}| e2 | ACTIVE
+     *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+     *      (30,40] | {n40,$n40,n50,n60}| e2 | ACTIVE
      *
-     * 4. FINISH_REPLACE at e3:
+     * 4. FINISH_REPLACE at e5 (MID_REPLACE at e4 is not shown since it only affects read placements):
      *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n40,$n40}| e1 | ACTIVE
-     *    + (10,20] | {n20,n30,$n40}    | e3 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n40,$n40,n50}| e1 | ACTIVE
-     *    + (20,30] | {n30,$n40,n50}    | e3 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,40] | {n40,$n40,n50,n60}| e1 | ACTIVE
-     *    + (30,40] | {$n40,n50,n60}    | e3 | ACTIVE
+     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+     *    > (10,20] | {n20,n30,n40,$n40}| e2 | SEALING@e5
+     *    + (10,20] | {n20,n30,$n40}    | e5 | ACTIVE
+     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+     *    > (20,30] | {n30,n40,$n40,n50}| e2 | SEALING@e5
+     *    + (20,30] | {n30,$n40,n50}    | e5 | ACTIVE
+     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+     *    > (30,40] | {n40,$n40,n50,n60}| e2 | SEALING@e5
+     *    + (30,40] | {$n40,n50,n60}    | e5 | ACTIVE
      *
-     * 5. RETIRE_SINGLE_NODE_SEQUENCE:
+     * 5. MARK_SHARDS_SEALED at e6, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e7):
      *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *    S (10,20] | {n20,n30,n40,$n40}| e1 | SEALED
-     *      (10,20] | {n20,n30,$n40}    | e3 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *    S (20,30] | {n30,n40,$n40,n50}| e1 | SEALED
-     *      (20,30] | {n30,$n40,n50}    | e3 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *    S (30,40] | {n40,$n40,n50,n60}| e1 | SEALED
-     *      (30,40] | {$n40,n50,n60}    | e3 | ACTIVE
+     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+     *    > (10,20] | {n20,n30,n40,$n40}| e2 | SEALED@e6
+     *      (10,20] | {n20,n30,$n40}    | e5 | ACTIVE
+     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+     *    > (20,30] | {n30,n40,$n40,n50}| e2 | SEALED@e6
+     *      (20,30] | {n30,$n40,n50}    | e5 | ACTIVE
+     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+     *    > (30,40] | {n40,$n40,n50,n60}| e2 | SEALED@e6
+     *      (30,40] | {$n40,n50,n60}    | e5 | ACTIVE
      *
      * [*] At this stage, after sealing the shards, we stream the sstables.
      * Non-repaired (not fully reconciled) SSTables must be split into
      * fully reconciled part and non-reconciled part. When streaming the
      * former, we will strip all the log offsets from their metadata.
      * Otherwise, the new node won't be able to compact them or mark them
-     * as reconciled/repaired - it is rightfully unaware of the sealed shards.
+     * as reconciled/repaired - it was never a participant of the sealed
+     * shards, so while they are present in cluster metadata, it holds no
+     * local state for them.
      * If we don't split them into two parts, then we risk being unable to
      * rebuild and filter any of the streamed SSTables on the receiving node.
      */
@@ -290,6 +314,10 @@ public final class SealingCoordinator
      * There is a tracked keyspace with RF=3.
      * A node n40 with token=40 is removed in the middle of the ring.
      *
+     * Notation and sealing mechanics are the same as in the BOOTSTRAP
+     * diagram above; with REMOVENODE, the departed node n40 does not
+     * participate in sealing.
+     *
      * 1. Initial state at e0:
      *
      *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
@@ -297,58 +325,60 @@ public final class SealingCoordinator
      *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
      *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
      *
-     * 2. START_LEAVE at e1:
+     * 2. START_LEAVE at e2 (PREPARE_LEAVE at e1 is not shown since it doesn't affect placements):
      *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *    + (10,20] | {n20,n30,n40,n50} | e1 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *    + (20,30] | {n30,n40,n50,n60} | e1 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *    + (30,40] | {n40,n50,n60,n70} | e1 | ACTIVE
+     *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e2
+     *    + (10,20] | {n20,n30,n40,n50} | e2 | ACTIVE
+     *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e2
+     *    + (20,30] | {n30,n40,n50,n60} | e2 | ACTIVE
+     *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e2
+     *    + (30,40] | {n40,n50,n60,n70} | e2 | ACTIVE
      *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
      *
-     * 3. MID_LEAVE at e2 [*]:
+     * 3. MARK_SHARDS_SEALED at e3, before streaming [*]:
      *
-     *    S (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n40,n50} | e1 | ACTIVE
-     *    S (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n40,n50,n60} | e1 | ACTIVE
-     *    S (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,40] | {n40,n50,n60,n70} | e1 | ACTIVE
+     *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+     *      (10,20] | {n20,n30,n40,n50} | e2 | ACTIVE
+     *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+     *      (20,30] | {n30,n40,n50,n60} | e2 | ACTIVE
+     *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+     *      (30,40] | {n40,n50,n60,n70} | e2 | ACTIVE
      *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
      *
-     * 4. FINISH_LEAVE at e3:
+     * 4. FINISH_LEAVE at e5 (MID_LEAVE at e4 is not shown since it only affects read placements):
      *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n40,n50} | e1 | ACTIVE
-     *    + (10,20] | {n20,n30,n50}     | e3 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n40,n50,n60} | e1 | ACTIVE
-     *    + (20,30] | {n30,n50,n60}     | e3 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,40] | {n40,n50,n60,n70} | e1 | ACTIVE
-     *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
-     *    + (30,50] | {n50,n60,n70}     | e3 | ACTIVE
+     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+     *    > (10,20] | {n20,n30,n40,n50} | e2 | SEALING@e5
+     *    + (10,20] | {n20,n30,n50}     | e5 | ACTIVE
+     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+     *    > (20,30] | {n30,n40,n50,n60} | e2 | SEALING@e5
+     *    + (20,30] | {n30,n50,n60}     | e5 | ACTIVE
+     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+     *    > (30,40] | {n40,n50,n60,n70} | e2 | SEALING@e5
+     *    > (40,50] | {n50,n60,n70}     | e0 | SEALING@e5
+     *    + (30,50] | {n50,n60,n70}     | e5 | ACTIVE
      *
-     * 5. RETIRE_SINGLE_NODE_SEQUENCE:
+     * 5. MARK_SHARDS_SEALED at e6, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e7):
      *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *    S (10,20] | {n20,n30,n40,n50} | e1 | SEALED
-     *      (10,20] | {n20,n30,n50}     | e3 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *    S (20,30] | {n30,n40,n50,n60} | e1 | SEALED
-     *      (20,30] | {n30,n50,n60}     | e3 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *    S (30,40] | {n40,n50,n60,n70} | e1 | SEALED
-     *    S (40,50] | {n50,n60,n70}     | e0 | SEALED
-     *      (30,50] | {n50,n60,n70}     | e3 | ACTIVE
+     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+     *    > (10,20] | {n20,n30,n40,n50} | e2 | SEALED@e6
+     *      (10,20] | {n20,n30,n50}     | e5 | ACTIVE
+     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+     *    > (20,30] | {n30,n40,n50,n60} | e2 | SEALED@e6
+     *      (20,30] | {n30,n50,n60}     | e5 | ACTIVE
+     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+     *    > (30,40] | {n40,n50,n60,n70} | e2 | SEALED@e6
+     *    > (40,50] | {n50,n60,n70}     | e0 | SEALED@e6
+     *      (30,50] | {n50,n60,n70}     | e5 | ACTIVE
      *
      * [*] At this stage, after sealing the shards, we stream the sstables.
      * Non-repaired (not fully reconciled) SSTables must be split into
      * fully reconciled part and non-reconciled part. When streaming the
      * former, we will strip all the log offsets from their metadata.
      * Otherwise, the new node won't be able to compact them or mark them
-     * as reconciled/repaired - it is rightfully unaware of the sealed shards.
+     * as reconciled/repaired - it was never a participant of the sealed
+     * shards, so while they are present in cluster metadata, it holds no
+     * local state for them.
      * If we don't split them into two parts, then we risk being unable to
      * rebuild and filter any of the streamed SSTables on the receiving node.
      */
