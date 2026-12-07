@@ -32,7 +32,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
 
-import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
@@ -60,7 +59,6 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
-import org.apache.cassandra.tcm.sequences.LeaveStreams;
 import org.apache.cassandra.tcm.transformations.MarkShardsSealed;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -71,7 +69,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
-/*
+/**
  * Sealing {@link Shard}s once a topology change obsoletes them.
  *
  * Happy Path Sequence:
@@ -92,429 +90,344 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
  * 5. When a down node comes up, have it talk to other nodes and learn about sealing, and what mutations/logs
  *    they have exchanged. Diff with what we have - in system tables and in the journal (though system table
  *    plus local replay should give us an up-to-date metadata state for the shard)
+ *
+ * <h2>BOOTSTRAP</h2>
+ *
+ * BOOTSTRAP sequence illustrated. Stages in which write placements
+ * remain unchanged, and only read placements change, are skipped
+ * here as irrelevant to sharding / sealing.
+ * Every transformation that changes write placements atomically adds
+ * new ACTIVE shards (+) and marks the ACTIVE shards they supersede as
+ * SEALING. Before the sequence proceeds with its next step, the shards
+ * marked SEALING by the previous step get drained and reconciled, then
+ * transitioned to SEALED by a MARK_SHARDS_SEALED commit. Shards that
+ * transitioned to SEALING or SEALED at a given step are marked with >.
+ * Epochs below assume no unrelated commits are interleaved.
+ *
+ * There is a tracked keyspace with RF=3.
+ * A node n35 with token=35 is added in the middle of the ring.
+ *
+ * 1. Initial state at e0:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
+ *
+ * 2. PREPARE_JOIN at e1:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e1
+ *    + (30,35] | {n40,n50,n60}     | e1 | ACTIVE
+ *    + (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * 3. MARK_SHARDS_SEALED at e2, before committing START_JOIN:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+ *      (30,35] | {n40,n50,n60}     | e1 | ACTIVE
+ *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * 4. START_JOIN at e3:
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e3
+ *    + (10,20] | {n20,n30,n35,n40} | e3 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e3
+ *    + (20,30] | {n30,n35,n40,n50} | e3 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+ *    > (30,35] | {n40,n50,n60}     | e1 | SEALING@e3
+ *    + (30,35] | {n35,n40,n50,n60} | e3 | ACTIVE
+ *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * 5. MARK_SHARDS_SEALED at e4, before streaming [*]:
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
+ *      (10,20] | {n20,n30,n35,n40} | e3 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
+ *      (20,30] | {n30,n35,n40,n50} | e3 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+ *    > (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
+ *      (30,35] | {n35,n40,n50,n60} | e3 | ACTIVE
+ *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * 6. FINISH_JOIN at e6 (MID_JOIN at e5 is not shown since it only affects read placements):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
+ *    > (10,20] | {n20,n30,n35,n40} | e3 | SEALING@e6
+ *    + (10,20] | {n20,n30,n35}     | e6 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
+ *    > (20,30] | {n30,n35,n40,n50} | e3 | SEALING@e6
+ *    + (20,30] | {n30,n35,n40}     | e6 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+ *      (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
+ *    > (30,35] | {n35,n40,n50,n60} | e3 | SEALING@e6
+ *    + (30,35] | {n35,n40,n50}     | e6 | ACTIVE
+ *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * 7. MARK_SHARDS_SEALED at e7, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e8):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
+ *    > (10,20] | {n20,n30,n35,n40} | e3 | SEALED@e7
+ *      (10,20] | {n20,n30,n35}     | e6 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
+ *    > (20,30] | {n30,n35,n40,n50} | e3 | SEALED@e7
+ *      (20,30] | {n30,n35,n40}     | e6 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+ *      (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
+ *    > (30,35] | {n35,n40,n50,n60} | e3 | SEALED@e7
+ *      (30,35] | {n35,n40,n50}     | e6 | ACTIVE
+ *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * [*] At this stage, after sealing the shards, we stream the sstables.
+ * All the offsets belonging to these sealed shards get stripped from
+ * stats component of streamed sstables. Otherwise, the new node
+ * won't be able to compact them or mark them as reconciled/repaired -
+ * it was never a participant of the sealed shards, so while they are
+ * present in cluster metadata, it holds no local state for them.
+ *
+ * <h2>REPLACE</h2>
+ *
+ * REPLACE sequence illustrated. Stages in which write placements
+ * remain unchanged, and only read placements change, are skipped
+ * here as irrelevant to sharding / sealing.
+ *
+ * There is a tracked keyspace with RF=3.
+ * Node n40 is dead, and is being replaced with $n40.
+ *
+ * Notation and sealing mechanics are the same as in the BOOTSTRAP
+ * diagram above; the dead node n40 does not participate in sealing.
+ *
+ * 1. Initial state at e0:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
+ *
+ * 2. START_REPLACE at e2 (PREPARE_REPLACE at e1 is not shown since it doesn't affect placements):
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e2
+ *    + (10,20] | {n20,n30,n40,$n40}| e2 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e2
+ *    + (20,30] | {n30,n40,$n40,n50}| e2 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e2
+ *    + (30,40] | {n40,$n40,n50,n60}| e2 | ACTIVE
+ *
+ * 3. MARK_SHARDS_SEALED at e3, before streaming [*]:
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *      (10,20] | {n20,n30,n40,$n40}| e2 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *      (20,30] | {n30,n40,$n40,n50}| e2 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *      (30,40] | {n40,$n40,n50,n60}| e2 | ACTIVE
+ *
+ * 4. FINISH_REPLACE at e5 (MID_REPLACE at e4 is not shown since it only affects read placements):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *    > (10,20] | {n20,n30,n40,$n40}| e2 | SEALING@e5
+ *    + (10,20] | {n20,n30,$n40}    | e5 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *    > (20,30] | {n30,n40,$n40,n50}| e2 | SEALING@e5
+ *    + (20,30] | {n30,$n40,n50}    | e5 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *    > (30,40] | {n40,$n40,n50,n60}| e2 | SEALING@e5
+ *    + (30,40] | {$n40,n50,n60}    | e5 | ACTIVE
+ *
+ * 5. MARK_SHARDS_SEALED at e6, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e7):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *    > (10,20] | {n20,n30,n40,$n40}| e2 | SEALED@e6
+ *      (10,20] | {n20,n30,$n40}    | e5 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *    > (20,30] | {n30,n40,$n40,n50}| e2 | SEALED@e6
+ *      (20,30] | {n30,$n40,n50}    | e5 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *    > (30,40] | {n40,$n40,n50,n60}| e2 | SEALED@e6
+ *      (30,40] | {$n40,n50,n60}    | e5 | ACTIVE
+ *
+ * [*] At this stage, after sealing the shards, we stream the sstables.
+ * Non-repaired (not fully reconciled) SSTables must be split into
+ * fully reconciled part and non-reconciled part. When streaming the
+ * former, we will strip all the log offsets from their metadata.
+ * Otherwise, the new node won't be able to compact them or mark them
+ * as reconciled/repaired - it was never a participant of the sealed
+ * shards, so while they are present in cluster metadata, it holds no
+ * local state for them.
+ * If we don't split them into two parts, then we risk being unable to
+ * rebuild and filter any of the streamed SSTables on the receiving node.
+ *
+ * <h2>UNBOOTSTRAP and REMOVENODE</h2>
+ *
+ * UNBOOTSTRAP and REMOVENODE sequences illustrated (same sequence as far as sharding is concerned).
+ * Stages in which write placements remain unchanged, and only read placements change, are skipped
+ * here as irrelevant to sharding / sealing.
+ *
+ * There is a tracked keyspace with RF=3.
+ * A node n40 with token=40 is removed in the middle of the ring.
+ *
+ * Notation and sealing mechanics are the same as in the BOOTSTRAP
+ * diagram above; with REMOVENODE, the departed node n40 does not
+ * participate in sealing.
+ *
+ * 1. Initial state at e0:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
+ *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
+ *
+ * 2. START_LEAVE at e2 (PREPARE_LEAVE at e1 is not shown since it doesn't affect placements):
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e2
+ *    + (10,20] | {n20,n30,n40,n50} | e2 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e2
+ *    + (20,30] | {n30,n40,n50,n60} | e2 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e2
+ *    + (30,40] | {n40,n50,n60,n70} | e2 | ACTIVE
+ *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
+ *
+ * 3. MARK_SHARDS_SEALED at e3, before streaming [*]:
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *      (10,20] | {n20,n30,n40,n50} | e2 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *      (20,30] | {n30,n40,n50,n60} | e2 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *      (30,40] | {n40,n50,n60,n70} | e2 | ACTIVE
+ *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
+ *
+ * 4. FINISH_LEAVE at e5 (MID_LEAVE at e4 is not shown since it only affects read placements):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *    > (10,20] | {n20,n30,n40,n50} | e2 | SEALING@e5
+ *    + (10,20] | {n20,n30,n50}     | e5 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *    > (20,30] | {n30,n40,n50,n60} | e2 | SEALING@e5
+ *    + (20,30] | {n30,n50,n60}     | e5 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *    > (30,40] | {n40,n50,n60,n70} | e2 | SEALING@e5
+ *    > (40,50] | {n50,n60,n70}     | e0 | SEALING@e5
+ *    + (30,50] | {n50,n60,n70}     | e5 | ACTIVE
+ *
+ * 5. MARK_SHARDS_SEALED at e6, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e7):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *    > (10,20] | {n20,n30,n40,n50} | e2 | SEALED@e6
+ *      (10,20] | {n20,n30,n50}     | e5 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *    > (20,30] | {n30,n40,n50,n60} | e2 | SEALED@e6
+ *      (20,30] | {n30,n50,n60}     | e5 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *    > (30,40] | {n40,n50,n60,n70} | e2 | SEALED@e6
+ *    > (40,50] | {n50,n60,n70}     | e0 | SEALED@e6
+ *      (30,50] | {n50,n60,n70}     | e5 | ACTIVE
+ *
+ * [*] At this stage, after sealing the shards, we stream the sstables.
+ * Non-repaired (not fully reconciled) SSTables must be split into
+ * fully reconciled part and non-reconciled part. When streaming the
+ * former, we will strip all the log offsets from their metadata.
+ * Otherwise, the new node won't be able to compact them or mark them
+ * as reconciled/repaired - it was never a participant of the sealed
+ * shards, so while they are present in cluster metadata, it holds no
+ * local state for them.
+ * If we don't split them into two parts, then we risk being unable to
+ * rebuild and filter any of the streamed SSTables on the receiving node.
+ *
+ * <h2>MOVE</h2>
+ *
+ * MOVE sequence illustrated. Stages in which write placements
+ * remain unchanged, and only read placements change, are skipped
+ * here as irrelevant to sharding / sealing.
+ *
+ * There is a tracked keyspace with RF=3.
+ * Node n20 with token=20 is moved to token=25 (keeping its name).
+ *
+ * Notation and sealing mechanics are the same as in the BOOTSTRAP
+ * diagram above; all participants, including the moving node, take
+ * part in sealing.
+ *
+ * 1. Initial state at e0:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *
+ * 2. PREPARE_MOVE at e1:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e1
+ *    + (20,25] | {n30,n40,n50}     | e1 | ACTIVE
+ *    + (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * 3. MARK_SHARDS_SEALED at e2, before committing START_MOVE:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+ *      (20,25] | {n30,n40,n50}     | e1 | ACTIVE
+ *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * 4. START_MOVE at e3:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+ *    > (20,25] | {n30,n40,n50}     | e1 | SEALING@e3
+ *    + (20,25] | {n20,n30,n40,n50} | e3 | ACTIVE
+ *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * 5. MARK_SHARDS_SEALED at e4, before streaming [*]:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+ *    > (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
+ *      (20,25] | {n20,n30,n40,n50} | e3 | ACTIVE
+ *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * 6. FINISH_MOVE at e6 (MID_MOVE at e5 is not shown since it only affects read placements):
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e6
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+ *      (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
+ *    > (20,25] | {n20,n30,n40,n50} | e3 | SEALING@e6
+ *    + (10,25] | {n20,n30,n40}     | e6 | ACTIVE
+ *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * 7. MARK_SHARDS_SEALED at e7, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e8):
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e7
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+ *      (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
+ *    > (20,25] | {n20,n30,n40,n50} | e3 | SEALED@e7
+ *      (10,25] | {n20,n30,n40}     | e6 | ACTIVE
+ *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * [*] At this stage, after sealing the shards, we stream the sstables.
+ * Unlike BOOTSTRAP, the receiving node isn't necessarily the moving one:
+ * when moving backwards, the moving node streams to the replicas gaining
+ * the ranges it is giving up.
+ * Non-repaired (not fully reconciled) SSTables must be split into
+ * fully reconciled part and non-reconciled part. When streaming the
+ * former, we will strip all the log offsets from their metadata.
+ * Otherwise, the receiving node won't be able to compact them or mark
+ * them as reconciled/repaired - it was never a participant of the sealed
+ * shards, so while they are present in cluster metadata, it holds no
+ * local state for them.
+ * If we don't split them into two parts, then we risk being unable to
+ * rebuild and filter any of the streamed SSTables on the receiving node.
  */
 public final class SealingCoordinator
 {
     private static final Logger logger = LoggerFactory.getLogger(SealingCoordinator.class);
 
     /*
-     * BOOTSTRAP sequence illustrated. Stages in which write placements
-     * remain unchanged, and only read placements change, are skipped
-     * here as irrelevant to sharding / sealing.
-     *
-     * Every transformation that changes write placements atomically adds
-     * new ACTIVE shards (+) and marks the ACTIVE shards they supersede as
-     * SEALING. Before the sequence proceeds with its next step, the shards
-     * marked SEALING by the previous step get drained and reconciled, then
-     * transitioned to SEALED by a MARK_SHARDS_SEALED commit. Shards that
-     * transitioned to SEALING or SEALED at a given step are marked with >.
-     * Epochs below assume no unrelated commits are interleaved.
-     *
-     * There is a tracked keyspace with RF=3.
-     * A node n35 with token=35 is added in the middle of the ring.
-     *
-     * 1. Initial state at e0:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *
-     * 2. PREPARE_JOIN at e1:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e1
-     *    + (30,35] | {n40,n50,n60}     | e1 | ACTIVE
-     *    + (35,40] | {n40,n50,n60}     | e1 | ACTIVE
-     *
-     * 3. MARK_SHARDS_SEALED at e2, before committing START_JOIN:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
-     *      (30,35] | {n40,n50,n60}     | e1 | ACTIVE
-     *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
-     *
-     * 4. START_JOIN at e3:
-     *
-     *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e3
-     *    + (10,20] | {n20,n30,n35,n40} | e3 | ACTIVE
-     *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e3
-     *    + (20,30] | {n30,n35,n40,n50} | e3 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
-     *    > (30,35] | {n40,n50,n60}     | e1 | SEALING@e3
-     *    + (30,35] | {n35,n40,n50,n60} | e3 | ACTIVE
-     *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
-     *
-     * 5. MARK_SHARDS_SEALED at e4, before streaming [*]:
-     *
-     *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
-     *      (10,20] | {n20,n30,n35,n40} | e3 | ACTIVE
-     *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
-     *      (20,30] | {n30,n35,n40,n50} | e3 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
-     *    > (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
-     *      (30,35] | {n35,n40,n50,n60} | e3 | ACTIVE
-     *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
-     *
-     * 6. FINISH_JOIN at e6 (MID_JOIN at e5 is not shown since it only affects read placements):
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
-     *    > (10,20] | {n20,n30,n35,n40} | e3 | SEALING@e6
-     *    + (10,20] | {n20,n30,n35}     | e6 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
-     *    > (20,30] | {n30,n35,n40,n50} | e3 | SEALING@e6
-     *    + (20,30] | {n30,n35,n40}     | e6 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
-     *      (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
-     *    > (30,35] | {n35,n40,n50,n60} | e3 | SEALING@e6
-     *    + (30,35] | {n35,n40,n50}     | e6 | ACTIVE
-     *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
-     *
-     * 7. MARK_SHARDS_SEALED at e7, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e8):
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
-     *    > (10,20] | {n20,n30,n35,n40} | e3 | SEALED@e7
-     *      (10,20] | {n20,n30,n35}     | e6 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
-     *    > (20,30] | {n30,n35,n40,n50} | e3 | SEALED@e7
-     *      (20,30] | {n30,n35,n40}     | e6 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
-     *      (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
-     *    > (30,35] | {n35,n40,n50,n60} | e3 | SEALED@e7
-     *      (30,35] | {n35,n40,n50}     | e6 | ACTIVE
-     *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
-     *
-     * [*] At this stage, after sealing the shards, we stream the sstables.
-     * All the offsets belonging to these sealed shards get stripped from
-     * stats component of streamed sstables. Otherwise, the new node
-     * won't be able to compact them or mark them as reconciled/repaired -
-     * it was never a participant of the sealed shards, so while they are
-     * present in cluster metadata, it holds no local state for them.
-     */
-
-    /**
-     * Seal the shards obsoleted by PREPARE_JOIN (range splits) before committing START_JOIN.
-     */
-    public static void sealShardsAtStartJoin(ClusterMetadata metadata, Epoch prepareEpoch)
-    {
-        seal(metadata, prepareEpoch);
-    }
-
-    /**
-     * Seal the shards obsoleted by START_JOIN at MID_JOIN, before the new node starts streaming (if it streams at all).
-     */
-    public static void sealShardsAtMidJoin(ClusterMetadata metadata, Epoch startEpoch)
-    {
-        seal(metadata, startEpoch);
-    }
-
-    /**
-     * Seal the intermediate, over-replicated shards created during START_JOIN and obsoleted by FINISH_JOIN.
-     */
-    public static void sealShardsAtFinishJoin(ClusterMetadata metadata, Epoch finishEpoch)
-    {
-        seal(metadata, finishEpoch);
-    }
-
-    /*
-     * REPLACE sequence illustrated. Stages in which write placements
-     * remain unchanged, and only read placements change, are skipped
-     * here as irrelevant to sharding / sealing.
-     *
-     * There is a tracked keyspace with RF=3.
-     * Node n40 is dead, and is being replaced with $n40.
-     *
-     * Notation and sealing mechanics are the same as in the BOOTSTRAP
-     * diagram above; the dead node n40 does not participate in sealing.
-     *
-     * 1. Initial state at e0:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *
-     * 2. START_REPLACE at e2 (PREPARE_REPLACE at e1 is not shown since it doesn't affect placements):
-     *
-     *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e2
-     *    + (10,20] | {n20,n30,n40,$n40}| e2 | ACTIVE
-     *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e2
-     *    + (20,30] | {n30,n40,$n40,n50}| e2 | ACTIVE
-     *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e2
-     *    + (30,40] | {n40,$n40,n50,n60}| e2 | ACTIVE
-     *
-     * 3. MARK_SHARDS_SEALED at e3, before streaming [*]:
-     *
-     *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
-     *      (10,20] | {n20,n30,n40,$n40}| e2 | ACTIVE
-     *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
-     *      (20,30] | {n30,n40,$n40,n50}| e2 | ACTIVE
-     *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
-     *      (30,40] | {n40,$n40,n50,n60}| e2 | ACTIVE
-     *
-     * 4. FINISH_REPLACE at e5 (MID_REPLACE at e4 is not shown since it only affects read placements):
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
-     *    > (10,20] | {n20,n30,n40,$n40}| e2 | SEALING@e5
-     *    + (10,20] | {n20,n30,$n40}    | e5 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
-     *    > (20,30] | {n30,n40,$n40,n50}| e2 | SEALING@e5
-     *    + (20,30] | {n30,$n40,n50}    | e5 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
-     *    > (30,40] | {n40,$n40,n50,n60}| e2 | SEALING@e5
-     *    + (30,40] | {$n40,n50,n60}    | e5 | ACTIVE
-     *
-     * 5. MARK_SHARDS_SEALED at e6, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e7):
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
-     *    > (10,20] | {n20,n30,n40,$n40}| e2 | SEALED@e6
-     *      (10,20] | {n20,n30,$n40}    | e5 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
-     *    > (20,30] | {n30,n40,$n40,n50}| e2 | SEALED@e6
-     *      (20,30] | {n30,$n40,n50}    | e5 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
-     *    > (30,40] | {n40,$n40,n50,n60}| e2 | SEALED@e6
-     *      (30,40] | {$n40,n50,n60}    | e5 | ACTIVE
-     *
-     * [*] At this stage, after sealing the shards, we stream the sstables.
-     * Non-repaired (not fully reconciled) SSTables must be split into
-     * fully reconciled part and non-reconciled part. When streaming the
-     * former, we will strip all the log offsets from their metadata.
-     * Otherwise, the new node won't be able to compact them or mark them
-     * as reconciled/repaired - it was never a participant of the sealed
-     * shards, so while they are present in cluster metadata, it holds no
-     * local state for them.
-     * If we don't split them into two parts, then we risk being unable to
-     * rebuild and filter any of the streamed SSTables on the receiving node.
-     */
-
-    /**
-     * Seal the shards obsoleted by START_REPLACE at MID_REPLACE, before the replacement node starts streaming (if it streams at all).
-     * The {@code deadNode} node cannot participate in the sealing.
-     */
-    public static void sealShardsAtMidReplace(ClusterMetadata metadata, Epoch startEpoch, @Nonnull NodeId deadNode)
-    {
-        seal(metadata, startEpoch, deadNode);
-    }
-
-    /**
-     * Seal the intermediate, over-replicated shards created during START_REPLACE and obsoleted by FINISH_REPLACE.
-     * The {@code deadNode} node cannot participate in the sealing.
-     */
-    public static void sealShardsAtFinishReplace(ClusterMetadata metadata, Epoch finishEpoch, @Nonnull NodeId deadNode)
-    {
-        seal(metadata, finishEpoch, deadNode);
-    }
-
-    /*
-     * UNBOOTSTRAP and REMOVENODE sequences illustrated (same sequence as far as sharding is concerned).
-     * Stages in which write placements remain unchanged, and only read placements change, are skipped
-     * here as irrelevant to sharding / sealing.
-     *
-     * There is a tracked keyspace with RF=3.
-     * A node n40 with token=40 is removed in the middle of the ring.
-     *
-     * Notation and sealing mechanics are the same as in the BOOTSTRAP
-     * diagram above; with REMOVENODE, the departed node n40 does not
-     * participate in sealing.
-     *
-     * 1. Initial state at e0:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
-     *
-     * 2. START_LEAVE at e2 (PREPARE_LEAVE at e1 is not shown since it doesn't affect placements):
-     *
-     *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e2
-     *    + (10,20] | {n20,n30,n40,n50} | e2 | ACTIVE
-     *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e2
-     *    + (20,30] | {n30,n40,n50,n60} | e2 | ACTIVE
-     *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e2
-     *    + (30,40] | {n40,n50,n60,n70} | e2 | ACTIVE
-     *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
-     *
-     * 3. MARK_SHARDS_SEALED at e3, before streaming [*]:
-     *
-     *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
-     *      (10,20] | {n20,n30,n40,n50} | e2 | ACTIVE
-     *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
-     *      (20,30] | {n30,n40,n50,n60} | e2 | ACTIVE
-     *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
-     *      (30,40] | {n40,n50,n60,n70} | e2 | ACTIVE
-     *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
-     *
-     * 4. FINISH_LEAVE at e5 (MID_LEAVE at e4 is not shown since it only affects read placements):
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
-     *    > (10,20] | {n20,n30,n40,n50} | e2 | SEALING@e5
-     *    + (10,20] | {n20,n30,n50}     | e5 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
-     *    > (20,30] | {n30,n40,n50,n60} | e2 | SEALING@e5
-     *    + (20,30] | {n30,n50,n60}     | e5 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
-     *    > (30,40] | {n40,n50,n60,n70} | e2 | SEALING@e5
-     *    > (40,50] | {n50,n60,n70}     | e0 | SEALING@e5
-     *    + (30,50] | {n50,n60,n70}     | e5 | ACTIVE
-     *
-     * 5. MARK_SHARDS_SEALED at e6, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e7):
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
-     *    > (10,20] | {n20,n30,n40,n50} | e2 | SEALED@e6
-     *      (10,20] | {n20,n30,n50}     | e5 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
-     *    > (20,30] | {n30,n40,n50,n60} | e2 | SEALED@e6
-     *      (20,30] | {n30,n50,n60}     | e5 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
-     *    > (30,40] | {n40,n50,n60,n70} | e2 | SEALED@e6
-     *    > (40,50] | {n50,n60,n70}     | e0 | SEALED@e6
-     *      (30,50] | {n50,n60,n70}     | e5 | ACTIVE
-     *
-     * [*] At this stage, after sealing the shards, we stream the sstables.
-     * Non-repaired (not fully reconciled) SSTables must be split into
-     * fully reconciled part and non-reconciled part. When streaming the
-     * former, we will strip all the log offsets from their metadata.
-     * Otherwise, the new node won't be able to compact them or mark them
-     * as reconciled/repaired - it was never a participant of the sealed
-     * shards, so while they are present in cluster metadata, it holds no
-     * local state for them.
-     * If we don't split them into two parts, then we risk being unable to
-     * rebuild and filter any of the streamed SSTables on the receiving node.
-     */
-
-    /**
-     * Seal the shards obsoleted by START_LEAVE before streaming, for both UNBOOTSTRAP and REMOVENODE.
-     */
-    public static void sealShardsAtMidLeave(ClusterMetadata metadata, Epoch startEpoch, NodeId leavingOrDeparted, LeaveStreams.Kind kind)
-    {
-        seal(metadata, startEpoch, kind == LeaveStreams.Kind.UNBOOTSTRAP ? null : leavingOrDeparted);
-    }
-
-    /**
-     * Seal the shards obsoleted by FINISH_LEAVE, for both UNBOOTSTRAP and REMOVENODE: the departed node's
-     * over-replicated generations created during START_LEAVE, plus the merge-half folded into its range.
-     */
-    public static void sealShardsAtFinishLeave(ClusterMetadata metadata, Epoch finishEpoch, NodeId leavingOrDeparted, LeaveStreams.Kind kind)
-    {
-        seal(metadata, finishEpoch, kind == LeaveStreams.Kind.UNBOOTSTRAP ? null : leavingOrDeparted);
-    }
-
-    /*
-     * MOVE sequence illustrated. Stages in which write placements
-     * remain unchanged, and only read placements change, are skipped
-     * here as irrelevant to sharding / sealing.
-     *
-     * There is a tracked keyspace with RF=3.
-     * Node n20 with token=20 is moved to token=25 (keeping its name).
-     *
-     * Notation and sealing mechanics are the same as in the BOOTSTRAP
-     * diagram above; all participants, including the moving node, take
-     * part in sealing.
-     *
-     * 1. Initial state at e0:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *
-     * 2. PREPARE_MOVE at e1:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e1
-     *    + (20,25] | {n30,n40,n50}     | e1 | ACTIVE
-     *    + (25,30] | {n30,n40,n50}     | e1 | ACTIVE
-     *
-     * 3. MARK_SHARDS_SEALED at e2, before committing START_MOVE:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
-     *      (20,25] | {n30,n40,n50}     | e1 | ACTIVE
-     *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
-     *
-     * 4. START_MOVE at e3:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
-     *    > (20,25] | {n30,n40,n50}     | e1 | SEALING@e3
-     *    + (20,25] | {n20,n30,n40,n50} | e3 | ACTIVE
-     *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
-     *
-     * 5. MARK_SHARDS_SEALED at e4, before streaming [*]:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
-     *    > (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
-     *      (20,25] | {n20,n30,n40,n50} | e3 | ACTIVE
-     *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
-     *
-     * 6. FINISH_MOVE at e6 (MID_MOVE at e5 is not shown since it only affects read placements):
-     *
-     *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e6
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
-     *      (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
-     *    > (20,25] | {n20,n30,n40,n50} | e3 | SEALING@e6
-     *    + (10,25] | {n20,n30,n40}     | e6 | ACTIVE
-     *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
-     *
-     * 7. MARK_SHARDS_SEALED at e7, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e8):
-     *
-     *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e7
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
-     *      (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
-     *    > (20,25] | {n20,n30,n40,n50} | e3 | SEALED@e7
-     *      (10,25] | {n20,n30,n40}     | e6 | ACTIVE
-     *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
-     *
-     * [*] At this stage, after sealing the shards, we stream the sstables.
-     * Unlike BOOTSTRAP, the receiving node isn't necessarily the moving one:
-     * when moving backwards, the moving node streams to the replicas gaining
-     * the ranges it is giving up.
-     * Non-repaired (not fully reconciled) SSTables must be split into
-     * fully reconciled part and non-reconciled part. When streaming the
-     * former, we will strip all the log offsets from their metadata.
-     * Otherwise, the receiving node won't be able to compact them or mark
-     * them as reconciled/repaired - it was never a participant of the sealed
-     * shards, so while they are present in cluster metadata, it holds no
-     * local state for them.
-     * If we don't split them into two parts, then we risk being unable to
-     * rebuild and filter any of the streamed SSTables on the receiving node.
-     */
-
-    /**
-     * Seal the shards obsoleted by PREPARE_MOVE (range splits) before committing START_MOVE.
-     */
-    public static void sealShardsAtStartMove(ClusterMetadata metadata, Epoch prepareEpoch)
-    {
-        seal(metadata, prepareEpoch);
-    }
-
-    /**
-     * Seal the shards obsoleted by START_MOVE at MID_MOVE, before streaming.
-     */
-    public static void sealShardsAtMidMove(ClusterMetadata metadata, Epoch startEpoch)
-    {
-        seal(metadata, startEpoch);
-    }
-
-    /**
-     * Seal the shards obsoleted by FINISH_MOVE: the intermediate, over-replicated shards created during START_MOVE,
-     * plus the shards over the ranges merged at the moving node's old token.
-     */
-    public static void sealShardsAtFinishMove(ClusterMetadata metadata, Epoch finishEpoch)
-    {
-        seal(metadata, finishEpoch);
-    }
-
-    /*
      * Sealing logic. The shards to seal at a step are those marked SEALING by the transformation committed at the given epoch.
      */
 
-    private static void seal(ClusterMetadata metadata, Epoch markedSealingAt)
+    public static void seal(ClusterMetadata metadata, Epoch markedSealingAt)
     {
         seal(metadata, markedSealingAt, null);
     }
 
-    private static void seal(ClusterMetadata metadata, Epoch markedSealingAt, @Nullable NodeId withoutNode)
+    public static void seal(ClusterMetadata metadata, Epoch markedSealingAt, @Nullable NodeId withoutNode)
     {
         Set<ShardMetadata> shards = metadata.mutationTrackingShards.markedSealingAt(markedSealingAt);
         awaitEpoch(shards, withoutNode, markedSealingAt); // wait for all involved replicas to mirror the shards marked SEALING

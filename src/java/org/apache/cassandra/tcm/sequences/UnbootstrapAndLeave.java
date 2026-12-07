@@ -203,8 +203,14 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
             case MID_LEAVE:
                 try
                 {
+                    // seal the shards obsoleted by START_LEAVE, before streaming; departed node cannot participate in the sealing on REMOVENODE
+                    if (MutationTrackingService.isEnabled() && streams.kind() != LeaveStreams.Kind.ASSASSINATE)
+                    {
+                        NodeId leavingOrDeparted = streams.kind() == LeaveStreams.Kind.UNBOOTSTRAP ? null : startLeave.nodeId();
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification, leavingOrDeparted);
+                    }
+
                     streams.execute(startLeave.nodeId(),
-                                    latestModification,
                                     startLeave.delta(),
                                     midLeave.delta(),
                                     finishLeave.delta());
@@ -239,13 +245,16 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
             case RETIRE_SINGLE_NODE_SEQUENCE:
                 try
                 {
+                    /*
+                     * Seal the shards obsoleted by FINISH_LEAVE, for both UNBOOTSTRAP and REMOVENODE: the departed node's
+                     * over-replicated generations created during START_LEAVE, plus the merge-half folded into its range.
+                     */
                     if (MutationTrackingService.isEnabled() && streams.kind() != LeaveStreams.Kind.ASSASSINATE)
                     {
-                        SealingCoordinator.sealShardsAtFinishLeave(ClusterMetadata.current(),
-                                                                   latestModification,
-                                                                   finishLeave.nodeId(),
-                                                                   streams.kind());
+                        NodeId leavingOrDeparted = streams.kind() == LeaveStreams.Kind.UNBOOTSTRAP ? null : finishLeave.nodeId();
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification, leavingOrDeparted);
                     }
+
                     ClusterMetadataService.instance().commit(retireSequence());
                 }
                 catch (Throwable t)

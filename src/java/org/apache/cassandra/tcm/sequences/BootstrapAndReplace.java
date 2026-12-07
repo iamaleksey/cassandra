@@ -229,8 +229,9 @@ public class BootstrapAndReplace extends MultiStepOperation<Epoch>
                 {
                     ClusterMetadata metadata = ClusterMetadata.current();
 
+                    // seal the shards obsoleted by START_REPLACE; replaced node cannot participate in the sealing
                     if (MutationTrackingService.isEnabled())
-                        SealingCoordinator.sealShardsAtMidReplace(metadata, latestModification, startReplace.replaced());
+                        SealingCoordinator.seal(metadata, latestModification, startReplace.replaced());
 
                     if (streamData)
                     {
@@ -312,12 +313,12 @@ public class BootstrapAndReplace extends MultiStepOperation<Epoch>
             case RETIRE_SINGLE_NODE_SEQUENCE:
                 try
                 {
+                    /*
+                     * Seal the intermediate, over-replicated shards created during START_REPLACE and obsoleted by FINISH_REPLACE.
+                     * Replaced node cannot participate in the sealing.
+                     */
                     if (MutationTrackingService.isEnabled())
-                    {
-                        SealingCoordinator.sealShardsAtFinishReplace(ClusterMetadata.current(),
-                                                                     latestModification,
-                                                                     startReplace.replaced());
-                    }
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification, startReplace.replaced());
                     metadata = ClusterMetadataService.instance().commit(retireSequence());
                 }
                 catch (Throwable e)

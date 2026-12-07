@@ -233,8 +233,9 @@ public class Move extends MultiStepOperation<Epoch>
                                 metadata.tokenMap.tokens(startMove.nodeId()),
                                 finishMove.newTokens);
 
+                    // seal the shards obsoleted by PREPARE_MOVE (range splits)
                     if (MutationTrackingService.isEnabled())
-                        SealingCoordinator.sealShardsAtStartMove(metadata, latestModification);
+                        SealingCoordinator.seal(metadata, latestModification);
 
                     ClusterMetadataService.instance().commit(startMove);
                 }
@@ -250,8 +251,9 @@ public class Move extends MultiStepOperation<Epoch>
                 {
                     ClusterMetadata metadata = ClusterMetadata.current();
 
+                    // seal the shards obsoleted by START_MOVE at MID_MOVE
                     if (MutationTrackingService.isEnabled())
-                        SealingCoordinator.sealShardsAtMidMove(metadata, latestModification);
+                        SealingCoordinator.seal(metadata, latestModification);
 
                     logger.info("fetching new ranges and streaming old ranges");
                     StreamPlan streamPlan = new StreamPlan(StreamOperation.RELOCATION);
@@ -343,8 +345,12 @@ public class Move extends MultiStepOperation<Epoch>
             case RETIRE_SINGLE_NODE_SEQUENCE:
                 try
                 {
+                    /*
+                     * Seal the shards obsoleted by FINISH_MOVE: the intermediate, over-replicated shards created during START_MOVE,
+                     * plus the shards over the ranges merged at the moving node's old token.
+                     */
                     if (MutationTrackingService.isEnabled())
-                        SealingCoordinator.sealShardsAtFinishMove(ClusterMetadata.current(), latestModification);
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification);
                     metadata = ClusterMetadataService.instance().commit(retireSequence());
                 }
                 catch (Throwable t)

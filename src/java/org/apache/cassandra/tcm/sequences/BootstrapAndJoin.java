@@ -218,8 +218,9 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
             case START_JOIN:
                 try
                 {
+                    // seal the shards obsoleted by PREPARE_JOIN (range splits)
                     if (MutationTrackingService.isEnabled())
-                        SealingCoordinator.sealShardsAtStartJoin(ClusterMetadata.current(), latestModification);
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification);
                     SystemKeyspace.updateLocalTokens(finishJoin.tokens);
                     ClusterMetadataService.instance().commit(startJoin);
                 }
@@ -240,8 +241,9 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
                     MovementMap movementMap = movements.left;
                     MovementMap strictMovementMap = movements.right;
 
+                    // seal the shards obsoleted by START_JOIN
                     if (MutationTrackingService.isEnabled())
-                        SealingCoordinator.sealShardsAtMidJoin(metadata, latestModification);
+                        SealingCoordinator.seal(metadata, latestModification);
 
                     if (streamData)
                     {
@@ -324,8 +326,9 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
             case RETIRE_SINGLE_NODE_SEQUENCE:
                 try
                 {
+                    // seal the intermediate, over-replicated shards created during START_JOIN and obsoleted by FINISH_JOIN
                     if (MutationTrackingService.isEnabled())
-                        SealingCoordinator.sealShardsAtFinishJoin(ClusterMetadata.current(), latestModification);
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification);
                     metadata = ClusterMetadataService.instance().commit(retireSequence());
                 }
                 catch (Throwable e)
