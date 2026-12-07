@@ -466,10 +466,18 @@ public final class SealingCoordinator
      *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
      *
      * [*] At this stage, after sealing the shards, we stream the sstables.
-     * As with the other topology changes, the receiving node strips all the
-     * log offsets from the streamed SSTables' metadata: it was never
-     * a participant of the sealed shards, so while they are present in
-     * cluster metadata, it holds no local state for them.
+     * Unlike BOOTSTRAP, the receiving node isn't necessarily the moving one:
+     * when moving backwards, the moving node streams to the replicas gaining
+     * the ranges it is giving up.
+     * Non-repaired (not fully reconciled) SSTables must be split into
+     * fully reconciled part and non-reconciled part. When streaming the
+     * former, we will strip all the log offsets from their metadata.
+     * Otherwise, the receiving node won't be able to compact them or mark
+     * them as reconciled/repaired - it was never a participant of the sealed
+     * shards, so while they are present in cluster metadata, it holds no
+     * local state for them.
+     * If we don't split them into two parts, then we risk being unable to
+     * rebuild and filter any of the streamed SSTables on the receiving node.
      */
 
     /**

@@ -182,7 +182,7 @@ public class CassandraStreamReceiver implements StreamReceiver
              * will error out downstream, during compaction.
              *
              * TODO (required): split partially-reconciled SSTables into reconciled / unreconciled halves
-             *      on the sender, as sketched in SealingCoordinator's MID_REPLACE / MID_LEAVE comments,
+             *      on the sender, as sketched in SealingCoordinator's MID_REPLACE / MID_LEAVE / MID_MOVE comments,
              *      then remove this logic. For unhappy-path follow-up.
              */
             for (SSTableReader reader : finished)

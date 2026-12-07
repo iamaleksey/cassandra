@@ -380,6 +380,7 @@ public class Move extends MultiStepOperation<Epoch>
     @Override
     public ClusterMetadata.Transformer cancel(ClusterMetadata metadata)
     {
+        // TODO (expected): reason about shard sealing states at various stages
         DataPlacements placements = metadata.placements;
 
         switch (next)
