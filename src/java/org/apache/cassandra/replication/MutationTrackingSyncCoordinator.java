@@ -359,7 +359,7 @@ public class MutationTrackingSyncCoordinator
             }
 
             if (state != null)
-                state.targets.putAll(entry.getValue());
+                entry.getValue().forEach((logId, offsets) -> state.targets.merge(logId, offsets, Offsets.Immutable::union));
         }
 
         logger.trace("Sync coordinator received sync response from {}", from);
