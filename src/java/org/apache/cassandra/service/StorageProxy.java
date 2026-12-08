@@ -1105,6 +1105,23 @@ public class StorageProxy implements StorageProxyMBean
         String keyspaceName = proposal.metadata().keyspace;
         Token tk = proposal.partitionKey().getToken();
 
+        // NOTE: this ReplicaPlan is a lie, this usage of ReplicaPlan could do with being clarified - the selected() collection is essentially (I think) never used
+        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(keyspace, consistencyLevel, tk, ReplicaPlans.writeAll);
+        AbstractReplicationStrategy rs = replicaPlan.replicationStrategy();
+
+        AbstractWriteResponseHandler<?> responseHandler =
+            rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, null, requestTime);
+
+        Replica localReplica = null;
+        for (Replica replica : replicaPlan.liveAndDown())
+        {
+            if (replica.isSelf())
+            {
+                localReplica = replica;
+                break;
+            }
+        }
+
         // Generate mutation ID for tracked keyspace, preserving the commit subclass
         MutationId mutationId;
         boolean mustAllocateMutationId = proposal.mutation.id().isNone();
@@ -1120,31 +1137,14 @@ public class StorageProxy implements StorageProxyMBean
             mutationId = proposal.mutation.id();
         }
 
-        // NOTE: this ReplicaPlan is a lie, this usage of ReplicaPlan could do with being clarified - the selected() collection is essentially (I think) never used
-        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(keyspace, consistencyLevel, tk, ReplicaPlans.writeAll);
-        AbstractReplicationStrategy rs = replicaPlan.replicationStrategy();
-
-        // If we are coordinating a new mutation id for the first time then create a TrackedWriteResponseHandler
-        AbstractWriteResponseHandler<?> responseHandler = rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, null, requestTime);
         responseHandler = TrackedWriteResponseHandler.wrap(responseHandler, mutationId);
-
-        // For tracked keyspaces, the local commit MUST execute synchronously BEFORE sending to remote replicas.
-        // This ensures the mutation is written to the journal before any failure callback can trigger
-        // reconciliation via ActiveLogReconciler.
         Message<Commit> message = Message.outWithFlag(PAXOS_COMMIT_REQ, proposal, MessageFlag.CALL_BACK_ON_FAILURE);
-        Replica localReplica = null;
-        for (Replica replica : replicaPlan.liveAndDown())
-        {
-            if (replica.isSelf())
-            {
-                localReplica = replica;
-                break;
-            }
-        }
 
-        // Execute local commit SYNCHRONOUSLY first to ensure journal write completes
         try
         {
+            // For tracked keyspaces, the local commit MUST execute synchronously BEFORE sending to remote replicas.
+            // This ensures the mutation is written to the journal before any failure callback can trigger
+            // reconciliation via ActiveLogReconciler.
             if (localReplica != null)
             {
                 PaxosState.commitDirect(proposal);
