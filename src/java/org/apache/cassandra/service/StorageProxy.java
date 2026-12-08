@@ -189,6 +189,8 @@ import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 import org.apache.cassandra.tracing.Tracing;
@@ -1104,6 +1106,9 @@ public class StorageProxy implements StorageProxyMBean
         boolean shouldBlock = !respondAfterSend && consistencyLevel != ConsistencyLevel.ANY;
         String keyspaceName = proposal.metadata().keyspace;
         Token tk = proposal.partitionKey().getToken();
+
+        if (proposal.mutation.hasShardEpoch())
+            ClusterMetadataService.instance().fetchLogFromCMS(Epoch.create(proposal.mutation.shardEpoch()));
 
         // NOTE: this ReplicaPlan is a lie, this usage of ReplicaPlan could do with being clarified - the selected() collection is essentially (I think) never used
         ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(keyspace, consistencyLevel, tk, ReplicaPlans.writeAll);

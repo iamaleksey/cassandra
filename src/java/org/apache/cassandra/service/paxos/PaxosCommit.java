@@ -294,6 +294,9 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
      */
     void start(EndpointsForToken allLive, EndpointsForToken allDown, boolean isUrgent, boolean async)
     {
+        if (commit.mutation.hasShardEpoch())
+            ClusterMetadataService.instance().fetchLogFromCMS(Epoch.create(commit.mutation.shardEpoch()));
+
         Message<Agreed> commitMessage = Message.out(PAXOS_COMMIT_REQ, commit, isUrgent);
 
         Message<Mutation> mutationMessage = null;
@@ -531,15 +534,14 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
             Agreed agreed = message.payload;
             ClusterMetadata metadata = ClusterMetadata.current();
 
-            boolean coordinatorSaysTracked = !agreed.mutation.id().isNone();
-            metadata = MigrationRouter.checkPaxosCommitMigration(metadata, message, message.from(),
-                                                                 agreed.metadata().keyspace, agreed.metadata().id,
-                                                                 agreed.partitionKey().getToken(),
-                                                                 coordinatorSaysTracked);
+            if (agreed.mutation.hasShardEpoch())
+                metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(metadata, message.from(), Epoch.create(agreed.mutation.shardEpoch()));
 
-            Epoch awaitAtLeast = Epoch.max(message.epoch(), Epoch.create(agreed.mutation.shardEpoch()));
-            if (awaitAtLeast.isAfter(metadata.epoch))
-                ClusterMetadataService.instance().fetchLogFromPeerOrCMSAsync(metadata, message.from(), awaitAtLeast);
+            boolean coordinatorSaysTracked = !agreed.mutation.id().isNone();
+            MigrationRouter.checkPaxosCommitMigration(metadata, message, message.from(),
+                                                      agreed.metadata().keyspace, agreed.metadata().id,
+                                                      agreed.partitionKey().getToken(),
+                                                      coordinatorSaysTracked);
 
             NoPayload response = execute(message.payload);
             // NOTE: for correctness, this must be our last action, so that we cannot throw an error and send both a response and a failure response

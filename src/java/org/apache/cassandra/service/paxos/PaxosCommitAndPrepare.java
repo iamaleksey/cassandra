@@ -44,7 +44,6 @@ import org.apache.cassandra.service.reads.tracked.TrackedRead.Id;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
-import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher.RequestTime;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -194,8 +193,7 @@ public class PaxosCommitAndPrepare
         public void doVerb(Message<Request> message)
         {
             Agreed commit = message.payload.commit;
-            Epoch awaitAtLeast = Epoch.max(message.epoch(), Epoch.create(commit.mutation.shardEpoch()));
-            ClusterMetadata metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(ClusterMetadata.current(), message.from(), awaitAtLeast);
+            ClusterMetadata metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(ClusterMetadata.current(), message.from(), message.epoch());
 
             boolean coordinatorSaysTracked = !commit.mutation.id().isNone();
             metadata = MigrationRouter.checkPaxosCommitMigration(metadata, message, message.from(),
