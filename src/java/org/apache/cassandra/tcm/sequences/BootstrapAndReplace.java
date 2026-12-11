@@ -48,6 +48,7 @@ import org.apache.cassandra.locator.EndpointsByReplica;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.replication.MutationTrackingService;
+import org.apache.cassandra.replication.MutationTrackingShards;
 import org.apache.cassandra.replication.SealingCoordinator;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
@@ -228,6 +229,10 @@ public class BootstrapAndReplace extends MultiStepOperation<Epoch>
                 {
                     ClusterMetadata metadata = ClusterMetadata.current();
 
+                    // seal the shards obsoleted by START_REPLACE; replaced node cannot participate in the sealing
+                    if (MutationTrackingService.isEnabled())
+                        SealingCoordinator.seal(metadata, latestModification, startReplace.replaced());
+
                     if (streamData)
                     {
                         MovementMap movements = movementMap(metadata.directory.endpoint(startReplace.replaced()), startReplace.delta());
@@ -308,13 +313,12 @@ public class BootstrapAndReplace extends MultiStepOperation<Epoch>
             case RETIRE_SINGLE_NODE_SEQUENCE:
                 try
                 {
+                    /*
+                     * Seal the intermediate, over-replicated shards created during START_REPLACE and obsoleted by FINISH_REPLACE.
+                     * Replaced node cannot participate in the sealing.
+                     */
                     if (MutationTrackingService.isEnabled())
-                    {
-                        SealingCoordinator.sealShardsAtFinishReplace(ClusterMetadata.current(),
-                                                                     latestModification.getEpoch(),
-                                                                     finishReplace.delta(),
-                                                                     startReplace.replaced());
-                    }
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification, startReplace.replaced());
                     metadata = ClusterMetadataService.instance().commit(retireSequence());
                 }
                 catch (Throwable e)
@@ -374,10 +378,15 @@ public class BootstrapAndReplace extends MultiStepOperation<Epoch>
                 throw new IllegalStateException("Can't revert replacement from " + next);
         }
 
+        MutationTrackingShards newShards =
+            metadata.mutationTrackingShards.forUpdatedWritePlacements(
+                metadata.schema, metadata.placements, placements, metadata.directory, metadata.nextEpoch());
+
         LockedRanges newLockedRanges = metadata.lockedRanges.unlock(lockKey);
         return metadata.transformer()
                        .withNodeState(startReplace.replacement(), NodeState.REGISTERED)
                        .with(placements)
+                       .with(newShards)
                        .with(newLockedRanges);
     }
 

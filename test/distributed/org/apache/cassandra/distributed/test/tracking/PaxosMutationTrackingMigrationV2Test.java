@@ -1083,7 +1083,7 @@ public class PaxosMutationTrackingMigrationV2Test extends TestBaseImpl
 
     /*
      * Covers: PaxosCommitAndPrepare.java
-     *   commit = commit.withMutationId(MutationId.none());
+     *   commit = commit.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
      *
      * First CAS while tracked stores committed ballot WITH mutation ID in system.paxos.
      * Migrate to untracked. Second CAS triggers FOUND_INCOMPLETE_COMMITTED which calls

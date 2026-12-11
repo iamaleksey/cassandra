@@ -22,6 +22,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.net.IVerbHandler;
@@ -100,7 +101,7 @@ public class PaxosCommitForwardHandler implements IVerbHandler<PaxosCommitForwar
                                 proposal.mutation.id(), ksName, proposal.metadata().name, proposal.partitionKey());
                     Tracing.trace("Stripping mutation ID {} from forwarded PaxosCommit for {}.{} partition {} - keyspace is untracked at handler",
                                   proposal.mutation.id(), ksName, proposal.metadata().name, proposal.partitionKey());
-                    reconciled = proposal.withMutationId(MutationId.none());
+                    reconciled = proposal.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
                 }
                 StorageProxy.commitPaxosUntracked(keyspace, reconciled, request.consistencyLevel,
                                                   true, Dispatcher.RequestTime.forImmediateExecution());

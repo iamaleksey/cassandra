@@ -32,6 +32,7 @@ import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
 
@@ -41,42 +42,22 @@ import org.jctools.maps.NonBlockingHashMapLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.SystemKeyspace;
-import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.replication.CoordinatorLog.CoordinatorLogPrimary;
-import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
 
 import static java.lang.String.format;
-import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 
 public class Shard
 {
     private static final Logger logger = LoggerFactory.getLogger(Shard.class);
-
-    /**
-     * 3 possible shard states:
-     * - ACTIVE: a shard that is allocating new mutation ids and participates in read reconciliations
-     * - SEALING: a shard that is being sealed; doesn't allocate new mutation ids, but participates
-     *     in read reconciliations
-     * - SEALED: a shard that was fully sealed; no new mutation ids get allocated for it, and it doesn't
-     *     get included into mutation summaries.
-     * <p>
-     * See {@link SealingCoordinator} for more context.
-     */
-    enum State
-    {
-        ACTIVE, SEALING, SEALED
-    }
 
     final int localNodeId;
     public final String keyspace;
@@ -88,15 +69,16 @@ public class Shard
     private final BiConsumer<Shard, CoordinatorLog> onNewLog;
     private final NonBlockingHashMapLong<CoordinatorLog> logs;
 
+    @Nullable
     private volatile CoordinatorLogPrimary currentLocalLog;
-    private volatile State state = State.ACTIVE;
+    private volatile ShardState state = ShardState.ACTIVE;
 
     Shard(int localNodeId,
           String keyspace,
           long sinceEpoch,
           Range<Token> range,
           Participants participants,
-          State state,
+          ShardState state,
           List<CoordinatorLog> logs,
           LongSupplier logIdProvider,
           BiConsumer<Shard, CoordinatorLog> onNewLog)
@@ -117,12 +99,12 @@ public class Shard
             this.logs.put(log.logId.asLong(), log);
             onNewLog.accept(Shard.this, log);
         }
-        this.currentLocalLog = createNewPrimaryLog();
+        this.currentLocalLog = state == ShardState.ACTIVE ? createNewPrimaryLog() : null;
     }
 
     Shard(int localNodeId, String keyspace, long sinceEpoch, Range<Token> range, Participants participants, LongSupplier logIdProvider, BiConsumer<Shard, CoordinatorLog> onNewLog)
     {
-        this(localNodeId, keyspace, sinceEpoch, range, participants, State.ACTIVE, Collections.emptyList(), logIdProvider, onNewLog);
+        this(localNodeId, keyspace, sinceEpoch, range, participants, ShardState.ACTIVE, Collections.emptyList(), logIdProvider, onNewLog);
     }
 
     void forEachLog(Consumer<CoordinatorLog> consumer)
@@ -130,6 +112,7 @@ public class Shard
         logs.values().forEach(consumer);
     }
 
+    @Nullable
     public CoordinatorLogPrimary currentLocalLog()
     {
         return currentLocalLog;
@@ -154,14 +137,6 @@ public class Shard
         this.logs = logs;
         this.onNewLog = onNewLog;
         this.currentLocalLog = currentLocalLog;
-    }
-
-    /**
-     * For rebuilding the MTS log->shard index after a topology change
-     */
-    void reportAllLogsToCallback()
-    {
-        logs.values().forEach(log -> onNewLog.accept(this, log));
     }
 
     void forEachLog(BiConsumer<Shard, CoordinatorLog> callback)
@@ -205,7 +180,7 @@ public class Shard
     @Nonnull
     MutationId nextId()
     {
-        if (state != State.ACTIVE)
+        if (state != ShardState.ACTIVE)
             throw new IllegalStateException(format("%s cannot assign next id, state: %s", this, state));
         MutationId nextId = currentLocalLog.nextId();
         if (nextId == null)
@@ -391,7 +366,7 @@ public class Shard
         return getOrCreate(mutationId.logId());
     }
 
-    private CoordinatorLog getOrCreate(CoordinatorLogId logId)
+    CoordinatorLog getOrCreate(CoordinatorLogId logId)
     {
         return getOrCreate(logId.asLong());
     }
@@ -438,13 +413,21 @@ public class Shard
      * Persist to / load from system table.
      */
 
-    private static final String INSERT_QUERY =
-        format("INSERT INTO %s.%s (keyspace_name, range_start, range_end, since_epoch, participants, state) VALUES (?, ?, ?, ?, ?, ?)",
-               SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.SHARDS);
-
-    void persistToSystemTables()
+    static Shard load(int localNodeId,
+                      String keyspace,
+                      long sinceEpoch,
+                      Range<Token> range,
+                      Participants participants,
+                      ShardState state,
+                      LongSupplier logIdProvider,
+                      BiConsumer<Shard, CoordinatorLog> onNewLog)
     {
-        executeInternal(INSERT_QUERY, keyspace, range.left.toString(), range.right.toString(), sinceEpoch, participants.asSet(), state.name());
+        List<CoordinatorLog> logs = CoordinatorLog.loadFromSystemTable(keyspace, sinceEpoch, range, localNodeId);
+        return new Shard(localNodeId, keyspace, sinceEpoch, range, participants, state, logs, logIdProvider, onNewLog);
+    }
+
+    void persistLogsToSystemTable()
+    {
         for (CoordinatorLog log : logs.values())
             log.persistToSystemTable();
     }
@@ -455,90 +438,13 @@ public class Shard
             log.updateLogsInSystemTable();
     }
 
-    private static final String SELECT_QUERY =
-        format("SELECT * FROM %s.%s", SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.SHARDS);
-    static ArrayList<Shard> loadFromSystemTables(int localNodeId, LongSupplier logIdProvider, BiConsumer<Shard, CoordinatorLog> onNewLog)
-    {
-        Token.TokenFactory factory = ClusterMetadata.current().partitioner.getTokenFactory();
-        ArrayList<Shard> shards = new ArrayList<>();
-        //noinspection DataFlowIssue
-        for (UntypedResultSet.Row row : executeInternal(SELECT_QUERY))
-        {
-            String keyspace = row.getString("keyspace_name");
-            long sinceEpoch = row.getLong("since_epoch");
-            String rangeStart = row.getString("range_start");
-            String rangeEnd = row.getString("range_end");
-            Range<Token> range = new Range<>(factory.fromString(rangeStart), factory.fromString(rangeEnd));
-            Set<Integer> participants = row.getFrozenSet("participants", Int32Type.instance);
-            State state = row.has("state") ? State.valueOf(row.getString("state")) : State.ACTIVE;
-            List<CoordinatorLog> logs = CoordinatorLog.loadFromSystemTable(keyspace, sinceEpoch, range, localNodeId);
-            shards.add(new Shard(localNodeId, keyspace, sinceEpoch, range, new Participants(participants), state, logs, logIdProvider, onNewLog));
-        }
-        return shards;
-    }
-
-    private static final String DELETE_QUERY =
-        format("DELETE FROM %s.%s WHERE keyspace_name = ? AND range_start = ? AND range_end = ? AND since_epoch = ?",
-               SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.SHARDS);
-
-    interface SinceEpochResolver
-    {
-        long UNRESOLVED = Long.MIN_VALUE;
-
-        long resolve(String keyspace, Range<Token> range, Participants participants);
-    }
-
-    static void migrateLegacySinceEpoch(Token.TokenFactory factory, SinceEpochResolver resolver)
-    {
-        //noinspection DataFlowIssue
-        for (UntypedResultSet.Row row : executeInternal(SELECT_QUERY))
-        {
-            if (row.getLong("since_epoch") != CoordinatorLog.LEGACY_SINCE_EPOCH)
-                continue;
-
-            String keyspace = row.getString("keyspace_name");
-            String rangeStart = row.getString("range_start");
-            String rangeEnd = row.getString("range_end");
-            Range<Token> range = new Range<>(factory.fromString(rangeStart), factory.fromString(rangeEnd));
-            Set<Integer> participants = row.getFrozenSet("participants", Int32Type.instance);
-            String state = row.has("state") ? row.getString("state") : State.ACTIVE.name();
-
-            long sinceEpoch = resolver.resolve(keyspace, range, new Participants(participants));
-            if (sinceEpoch == SinceEpochResolver.UNRESOLVED)
-            {
-                logger.error("Could not determine since_epoch for legacy mutation tracking shard {} {} with participants {}; leaving it as is",
-                             keyspace, range, participants);
-                continue;
-            }
-
-            CoordinatorLog.migrateLegacyLogs(keyspace, rangeStart, rangeEnd, sinceEpoch);
-            executeInternal(INSERT_QUERY, keyspace, rangeStart, rangeEnd, sinceEpoch, participants, state);
-            executeInternal(DELETE_QUERY, keyspace, rangeStart, rangeEnd, CoordinatorLog.LEGACY_SINCE_EPOCH);
-            logger.info("Migrated legacy mutation tracking shard {} {} with participants {} from since_epoch {} to {}",
-                        keyspace, range, participants, CoordinatorLog.LEGACY_SINCE_EPOCH, sinceEpoch);
-        }
-    }
-
     /*
      * Sealing
      */
 
-    void markSealing()
-    {
-        // TODO (expected): consider what can possibly go wrong with the no-op on SEALED
-        if (state == State.SEALED)
-            return;
-
-        if (state != State.SEALING)
-        {
-            state = State.SEALING;
-            persistToSystemTables();
-        }
-    }
-
     boolean isDrained()
     {
-        return state != State.ACTIVE && pendingIdAllocations.get() == 0 && pendingLocalWrites.isEmpty();
+        return (state == ShardState.SEALING || state == ShardState.SEALED) && pendingIdAllocations.get() == 0 && pendingLocalWrites.isEmpty();
     }
 
     /**
@@ -573,21 +479,24 @@ public class Shard
         return true;
     }
 
-    void markSealed()
-    {
-        if (state == State.ACTIVE)
-            throw new IllegalStateException(format("%s cannot transition to SEALED from %s", this, state));
-
-        if (state != State.SEALED)
-        {
-            state = State.SEALED;
-            persistToSystemTables();
-        }
-    }
-
     public boolean isSealed()
     {
-        return state == State.SEALED;
+        return state == ShardState.SEALED;
+    }
+
+    boolean isActive()
+    {
+        return state == ShardState.ACTIVE;
+    }
+
+    ShardState state()
+    {
+        return state;
+    }
+
+    void setState(ShardState state)
+    {
+        this.state = state;
     }
 
     public Range<Token> tokenRange()

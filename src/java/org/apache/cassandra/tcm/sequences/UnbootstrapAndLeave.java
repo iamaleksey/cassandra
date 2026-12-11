@@ -35,6 +35,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.DynamicEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.replication.MutationTrackingService;
+import org.apache.cassandra.replication.MutationTrackingShards;
 import org.apache.cassandra.replication.SealingCoordinator;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -202,6 +203,13 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
             case MID_LEAVE:
                 try
                 {
+                    // seal the shards obsoleted by START_LEAVE, before streaming; departed node cannot participate in the sealing on REMOVENODE
+                    if (MutationTrackingService.isEnabled() && streams.kind() != LeaveStreams.Kind.ASSASSINATE)
+                    {
+                        NodeId leavingOrDeparted = streams.kind() == LeaveStreams.Kind.UNBOOTSTRAP ? null : startLeave.nodeId();
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification, leavingOrDeparted);
+                    }
+
                     streams.execute(startLeave.nodeId(),
                                     startLeave.delta(),
                                     midLeave.delta(),
@@ -237,14 +245,16 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
             case RETIRE_SINGLE_NODE_SEQUENCE:
                 try
                 {
+                    /*
+                     * Seal the shards obsoleted by FINISH_LEAVE, for both UNBOOTSTRAP and REMOVENODE: the departed node's
+                     * over-replicated generations created during START_LEAVE, plus the merge-half folded into its range.
+                     */
                     if (MutationTrackingService.isEnabled() && streams.kind() != LeaveStreams.Kind.ASSASSINATE)
                     {
-                        SealingCoordinator.sealShardsAtFinishLeave(ClusterMetadata.current(),
-                                                                   latestModification.getEpoch(),
-                                                                   finishLeave.delta(),
-                                                                   finishLeave.nodeId(),
-                                                                   streams.kind());
+                        NodeId leavingOrDeparted = streams.kind() == LeaveStreams.Kind.UNBOOTSTRAP ? null : finishLeave.nodeId();
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification, leavingOrDeparted);
                     }
+
                     ClusterMetadataService.instance().commit(retireSequence());
                 }
                 catch (Throwable t)
@@ -298,9 +308,15 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
             default:
                 throw new IllegalStateException("Can't revert leave from " + next);
         }
+
+        MutationTrackingShards newShards =
+            metadata.mutationTrackingShards.forUpdatedWritePlacements(
+                metadata.schema, metadata.placements, placements, metadata.directory, metadata.nextEpoch());
+
         LockedRanges newLockedRanges = metadata.lockedRanges.unlock(lockKey);
         return metadata.transformer()
                        .with(placements)
+                       .with(newShards)
                        .with(newLockedRanges)
                        .withNodeState(startLeave.nodeId(), NodeState.JOINED);
     }

@@ -49,6 +49,7 @@ import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.repair.messages.MutationTrackingSyncRequest;
 import org.apache.cassandra.repair.messages.MutationTrackingSyncResponse;
 import org.apache.cassandra.repair.messages.RepairMessage;
+import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
@@ -70,7 +71,7 @@ public class MutationTrackingSyncCoordinator
     private final AsyncPromise<Void> completionFuture = new AsyncPromise<>();
 
     // Per-shard state: tracks what each node has reported for that shard.
-    private ImmutableMap<Range<Token>, ShardSyncState> shardStates;
+    private ImmutableMap<ShardKey, ShardSyncState> shardStates;
 
     // Host IDs of participants for scoped offset collection/completion.
     // Null means all shard participants (no filtering).
@@ -125,18 +126,17 @@ public class MutationTrackingSyncCoordinator
             throw new IllegalStateException("Sync coordinator already started");
 
         List<Shard> overlappingShards = new ArrayList<>();
-        MutationTrackingService.instance().forEachShardInKeyspace(keyspace, shard -> {
-            if (shard.range.intersects(range))
+        for (Shard shard : currentOverlappingShards().values())
+            if (!shard.isSealed())
                 overlappingShards.add(shard);
-        });
 
-        checkState(!overlappingShards.isEmpty(), "No intersecting shards found for keyspace {} range {}", keyspace, range);
+        checkState(!overlappingShards.isEmpty(), "No intersecting shards found for keyspace %s range %s", keyspace, range);
 
-        ImmutableMap.Builder<Range<Token>, ShardSyncState> builder = ImmutableMap.builder();
+        ImmutableMap.Builder<ShardKey, ShardSyncState> builder = ImmutableMap.builder();
         for (Shard shard : overlappingShards)
         {
             ShardSyncState state = new ShardSyncState(shard, liveHostIds);
-            builder.put(shard.range, state);
+            builder.put(new ShardKey(shard.range, shard.sinceEpoch), state);
         }
         shardStates = builder.build();
 
@@ -222,15 +222,26 @@ public class MutationTrackingSyncCoordinator
     }
 
     /**
-     * Checks if any of the shards we're tracking have changed due to topology updates.
-     * If a change is detected, fails the repair via {@link #fail(Throwable)}.
+     * Checks if any of the shards we're tracking have changed due to topology updates: a tracked shard is no longer
+     * present, or a new unsealed shard intersecting the range has appeared. A tracked shard becoming SEALED is not a
+     * change. If a change is detected, fails the repair via {@link #fail(Throwable)}.
      */
     private void checkForTopologyChange()
     {
-        for (ShardSyncState state : shardStates.values())
+        Map<ShardKey, Shard> current = currentOverlappingShards();
+
+        for (Map.Entry<ShardKey, ShardSyncState> entry : shardStates.entrySet())
         {
-            Shard currentShard = getCurrentShard(state.shard.range);
-            if (currentShard != state.shard)
+            if (current.get(entry.getKey()) != entry.getValue().shard)
+            {
+                fail(new RuntimeException("Repair failed: topology changed during sync"));
+                return;
+            }
+        }
+
+        for (Map.Entry<ShardKey, Shard> entry : current.entrySet())
+        {
+            if (!entry.getValue().isSealed() && !shardStates.containsKey(entry.getKey()))
             {
                 fail(new RuntimeException("Repair failed: topology changed during sync"));
                 return;
@@ -238,14 +249,14 @@ public class MutationTrackingSyncCoordinator
         }
     }
 
-    private Shard getCurrentShard(Range<Token> shardRange)
+    private Map<ShardKey, Shard> currentOverlappingShards()
     {
-        Shard[] result = new Shard[1];
+        Map<ShardKey, Shard> shards = new HashMap<>();
         MutationTrackingService.instance().forEachShardInKeyspace(keyspace, shard -> {
-            if (shard.range.equals(shardRange))
-                result[0] = shard;
+            if (shard.range.intersects(range))
+                shards.put(new ShardKey(shard.range, shard.sinceEpoch), shard);
         });
-        return result[0];
+        return shards;
     }
 
     private void fail(Throwable cause)
@@ -320,14 +331,35 @@ public class MutationTrackingSyncCoordinator
             return;
 
         // Update shard targets with the offsets received from the participant
-        for (Map.Entry<Range<Token>, Map<CoordinatorLogId, Offsets.Immutable>> entry : response.offsetsByShard.entrySet())
+        for (Map.Entry<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> entry : response.offsetsByShard.entrySet())
         {
-            Range<Token> shardRange = entry.getKey();
-            ShardSyncState state = shardStates.get(shardRange);
-            if (state != null)
+            ShardKey key = entry.getKey();
+            ShardSyncState state;
+            if (key.sinceEpoch != MutationTrackingSyncResponse.UNKNOWN_SINCE_EPOCH)
             {
-                state.targets.putAll(entry.getValue());
+                state = shardStates.get(key);
             }
+            else
+            {
+                // TODO (expected): get rid of this and related compat logic once dev clusters are all on V2
+                List<ShardSyncState> matching = new ArrayList<>(1);
+                shardStates.forEach((k, s) -> {
+                    if (k.range.equals(key.range))
+                        matching.add(s);
+                });
+
+                if (matching.size() > 1)
+                {
+                    fail(new RuntimeException(String.format("Mutation tracking sync failed: participant %s identified shards of range %s by range only, " +
+                                                            "which is ambiguous with %d shard generations; mutation tracking cluster safe version must be at least %s",
+                                                            from, key.range, matching.size(), Version.V2)));
+                    return;
+                }
+                state = matching.isEmpty() ? null : matching.get(0);
+            }
+
+            if (state != null)
+                entry.getValue().forEach((logId, offsets) -> state.targets.merge(logId, offsets, Offsets.Immutable::union));
         }
 
         logger.trace("Sync coordinator received sync response from {}", from);
@@ -388,18 +420,36 @@ public class MutationTrackingSyncCoordinator
         checkState(!commonRanges.isEmpty(), "No ranges to sync");
 
         List<MutationTrackingSyncCoordinator> syncCoordinators = new ArrayList<>();
-        for (CommonRange commonRange : commonRanges)
+        try
         {
-            for (Range<Token> range : commonRange.ranges)
+            for (CommonRange commonRange : commonRanges)
             {
-                RepairJobDesc desc = new RepairJobDesc(parentSession, TimeUUID.Generator.nextTimeUUID(),
-                                                       keyspace, "Mutation Tracking Sync", List.of(range));
-                MutationTrackingSyncCoordinator syncCoordinator =
-                    new MutationTrackingSyncCoordinator(ctx, desc, commonRange.endpoints, metadata);
-                syncCoordinator.start();
-                syncCoordinators.add(syncCoordinator);
-                logger.info("Started mutation tracking sync for range {}", range);
+                for (Range<Token> range : commonRange.ranges)
+                {
+                    RepairJobDesc desc = new RepairJobDesc(parentSession, TimeUUID.Generator.nextTimeUUID(),
+                                                           keyspace, "Mutation Tracking Sync", List.of(range));
+                    MutationTrackingSyncCoordinator syncCoordinator =
+                        new MutationTrackingSyncCoordinator(ctx, desc, commonRange.endpoints, metadata);
+                    syncCoordinators.add(syncCoordinator);
+                    syncCoordinator.start();
+                    logger.info("Started mutation tracking sync for range {}", range);
+                }
             }
+        }
+        catch (Throwable t)
+        {
+            for (MutationTrackingSyncCoordinator syncCoordinator : syncCoordinators)
+            {
+                try
+                {
+                    syncCoordinator.cancel();
+                }
+                catch (Throwable t2)
+                {
+                    t.addSuppressed(t2);
+                }
+            }
+            throw t;
         }
 
         AsyncPromise<List<MutationTrackingSyncCoordinator>> resultPromise = new AsyncPromise<>();
@@ -520,6 +570,9 @@ public class MutationTrackingSyncCoordinator
 
         boolean isComplete()
         {
+            if (shard.isSealed())
+                return true;
+
             Map<CoordinatorLogId, Offsets.Immutable> currentReconciled = shard.collectReconciledOffsetsPerLog(liveHostIds);
 
             for (Map.Entry<CoordinatorLogId, Offsets.Immutable> entry : targets.entrySet())

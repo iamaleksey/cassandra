@@ -32,11 +32,13 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.replication.MutationTrackingShards;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.PlacementDeltas;
 import org.apache.cassandra.tcm.ownership.PlacementProvider;
 import org.apache.cassandra.tcm.ownership.PlacementTransitionPlan;
@@ -121,10 +123,16 @@ public class PrepareMove implements Transformation
                                          finishMove,
                                          false);
 
+        DataPlacements startingPlacements = transitionPlan.toSplit.apply(prev.nextEpoch(), prev.placements);
+        MutationTrackingShards newShards =
+            prev.mutationTrackingShards.forUpdatedWritePlacements(
+                prev.schema, prev.placements, startingPlacements, prev.directory, prev.nextEpoch());
+
         return Transformation.success(prev.transformer()
                                           .withNodeState(nodeId, NodeState.MOVING)
                                           .with(prev.lockedRanges.lock(lockKey, rangesToLock))
-                                          .with(transitionPlan.toSplit.apply(prev.nextEpoch(), prev.placements))
+                                          .with(startingPlacements)
+                                          .with(newShards)
                                           .with(prev.inProgressSequences.with(nodeId, sequence)),
                                       rangesToLock);
     }
@@ -280,8 +288,7 @@ public class PrepareMove implements Transformation
                 out.writeUnsignedVInt32(tokens.size());
                 for (Token token : tokens)
                     Token.metadataSerializer.serialize(token, out, version);
-                // TODO (now): confirm that this is the Version to use
-                if (version.isAtLeast(Version.TBD_UNLOCK_STEP))
+                if (version.isAtLeast(Version.MIN_MUTATION_TRACKING_TOPOLOGY_VERSION))
                     out.writeBoolean(((FinishMove) t).unlock);
             }
 
@@ -296,10 +303,9 @@ public class PrepareMove implements Transformation
                 for (int i = 0; i < numTokens; i++)
                     tokens.add(Token.metadataSerializer.deserialize(in, partitioner, version));
 
-                // RetireSingleNodeSequence step which follows after FinishMove was introduced in TBD_UNLOCK_STEP
+                // RetireSingleNodeSequence step which follows after FinishMove was introduced in MIN_MUTATION_TRACKING_TOPOLOGY_VERSION
                 // to support mutation tracking, and unlock now happens in that step.
-                // TODO (now): confirm the correct Version to use here.
-                boolean unlock = version.isBefore(Version.TBD_UNLOCK_STEP) || in.readBoolean();
+                boolean unlock = version.isBefore(Version.MIN_MUTATION_TRACKING_TOPOLOGY_VERSION) || in.readBoolean();
                 return new FinishMove(nodeId, tokens, delta, lockKey, unlock);
             }
 
@@ -310,8 +316,7 @@ public class PrepareMove implements Transformation
                 size += TypeSizes.sizeofUnsignedVInt(tokens.size());
                 for (Token token : tokens)
                     size += Token.metadataSerializer.serializedSize(token, version);
-                // TODO (now): confirm the correct Version to use here.
-                if (version.isAtLeast(Version.TBD_UNLOCK_STEP))
+                if (version.isAtLeast(Version.MIN_MUTATION_TRACKING_TOPOLOGY_VERSION))
                     size += TypeSizes.sizeof(((FinishMove)t).unlock);
                 return size;
             }

@@ -194,7 +194,7 @@ public final class SystemKeyspace
     public static final String METADATA_LOG = "local_metadata_log";
     public static final String METADATA_SNAPSHOTS = "metadata_snapshots";
     public static final String HOST_LOG_ID = "host_log_id";
-    public static final String SHARDS = "shards";
+    @Deprecated(since = "6.1.0") public static final String SHARDS = "shards";
     public static final String COORDINATOR_LOGS = "coordinator_logs";
 
     /**
@@ -264,6 +264,7 @@ public final class SystemKeyspace
                 + "most_recent_commit blob,"
                 + "most_recent_commit_at timeuuid,"
                 + "most_recent_commit_mutation_id blob,"
+                + "most_recent_commit_shard_epoch bigint,"
                 + "most_recent_commit_version int,"
                 + "proposal blob,"
                 + "proposal_ballot timeuuid,"
@@ -558,6 +559,7 @@ public final class SystemKeyspace
               + "PRIMARY KEY ((key)))")
               .build();
 
+    @Deprecated(since = "6.1.0")
     private static final TableMetadata Shards =
         parse(SHARDS,
               "mutation tracking shards",
@@ -1621,13 +1623,14 @@ public final class SystemKeyspace
         // We always erase the last proposal (with the commit timestamp to no erase more recent proposal in case the commit is old)
         // even though that's really just an optimization  since SP.beginAndRepairPaxos will exclude accepted proposal older than the mrc.
         ByteBuffer mutationIdBytes = commit.mutation.id().isNone() ? null : commit.mutation.id().toByteBuffer();
+        Long shardEpoch = commit.mutation.hasShardEpoch() ? commit.mutation.shardEpoch() : null;
 
         if (commit instanceof Commit.CommittedWithTTL)
         {
             long localDeletionTime = ((Commit.CommittedWithTTL) commit).localDeletionTime;
             int ttlInSec = legacyPaxosTtlSec(commit.metadata());
             long nowInSec = localDeletionTime - ttlInSec;
-            String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? AND TTL ? SET proposal_ballot = null, proposal = null, proposal_version = null, most_recent_commit_at = ?, most_recent_commit = ?, most_recent_commit_version = ?, most_recent_commit_mutation_id = ? WHERE row_key = ? AND cf_id = ?";
+            String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? AND TTL ? SET proposal_ballot = null, proposal = null, proposal_version = null, most_recent_commit_at = ?, most_recent_commit = ?, most_recent_commit_version = ?, most_recent_commit_mutation_id = ?, most_recent_commit_shard_epoch = ? WHERE row_key = ? AND cf_id = ?";
             executeInternalWithNowInSec(cql,
                             nowInSec,
                             commit.ballot.unixMicros(),
@@ -1636,18 +1639,20 @@ public final class SystemKeyspace
                             PartitionUpdate.toBytes(commit.update, MessagingService.current_version),
                             MessagingService.current_version,
                             mutationIdBytes,
+                            shardEpoch,
                             commit.partitionKey().getKey(),
                             commit.metadata().id.asUUID());
         }
         else
         {
-            String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? SET proposal_ballot = null, proposal = null, proposal_version = null, most_recent_commit_at = ?, most_recent_commit = ?, most_recent_commit_version = ?, most_recent_commit_mutation_id = ? WHERE row_key = ? AND cf_id = ?";
+            String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? SET proposal_ballot = null, proposal = null, proposal_version = null, most_recent_commit_at = ?, most_recent_commit = ?, most_recent_commit_version = ?, most_recent_commit_mutation_id = ?, most_recent_commit_shard_epoch = ? WHERE row_key = ? AND cf_id = ?";
             executeInternal(cql,
                             commit.ballot.unixMicros(),
                             commit.ballot,
                             PartitionUpdate.toBytes(commit.update, MessagingService.current_version),
                             MessagingService.current_version,
                             mutationIdBytes,
+                            shardEpoch,
                             commit.partitionKey().getKey(),
                             commit.metadata().id.asUUID());
         }

@@ -67,10 +67,9 @@ import static org.junit.Assert.assertTrue;
  * End-to-end tests for mutation tracking repair.
  *
  * Each test creates a unique keyspace. Keyspaces are not dropped between tests because
- * dropping a tracked keyspace while background offset broadcasts are in flight causes
- * NoSuchElementException in MutationTrackingService.getOrCreateShards (the broadcast
- * tries to look up the dropped keyspace's metadata). The keyspaces are cleaned up when
- * the cluster is closed at the end of the test class.
+ * dropping a tracked keyspace while background offset broadcasts were in flight used to fail
+ * in the broadcast handler, which looked up the dropped keyspace's metadata. The keyspaces
+ * are cleaned up when the cluster is closed at the end of the test class.
  */
 public class MutationTrackingRepairTest extends TestBaseImpl
 {

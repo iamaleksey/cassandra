@@ -54,7 +54,7 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Removenode of a (dead) node in a tracked keyspace (single-token, no vnodes), exercising the removenode-side shard
- * sealing in {@link org.apache.cassandra.replication.SealingCoordinator#sealShardsAtMidLeave}.
+ * sealing in {@link org.apache.cassandra.tcm.sequences.UnbootstrapAndLeave}.
  * <p>
  * Removenode runs the same {@code PrepareLeave} -> {@code UnbootstrapAndLeave} sequence as decommission (separate
  * committed epochs, a {@code ProgressBarrier} that excludes the dead node), but the leaving node is <em>dead</em>:

@@ -53,11 +53,10 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Decommission of a node in a tracked keyspace (single-token, no vnodes), exercising the leave-side shard sealing
- * in {@link org.apache.cassandra.replication.SealingCoordinator}:
+ * in {@link org.apache.cassandra.tcm.sequences.UnbootstrapAndLeave}:
  * <ul>
- *   <li>{@code collectAndSealDecommissionObsoletedShards} (pre-streaming, from {@code UnbootstrapStreams}) seals the pre-leave
- *       shards over the handed-off ranges, and</li>
- *   <li>{@code collectAndSealFinishLeaveShards} (post-FINISH_LEAVE, from {@code UnbootstrapAndLeave}) seals the
+ *   <li>at MID_LEAVE, before streaming, sealing the pre-leave shards over the handed-off ranges, and</li>
+ *   <li>at RETIRE_SINGLE_NODE_SEQUENCE, after FINISH_LEAVE, sealing the
  *       intermediate over-replicated shards created during START_LEAVE plus any shard obsoleted only by the
  *       range merge.</li>
  * </ul>

@@ -230,7 +230,8 @@ public class ForwardedWrite
              * epochs matching; if Shard's participants no longer match the recepients calculated on
              * the coordinator, we need to abort here and now.
              */
-            MutationId id = MutationTrackingService.instance().nextMutationId(keyspaceName, token);
+            MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(keyspaceName, token);
+            MutationId id = idAndEpoch.id;
 
             Mutation mutation;
             LeaderCallback handler;
@@ -257,7 +258,7 @@ public class ForwardedWrite
                     throw new CoordinatorBehindException(msg);
                 }
 
-                mutation = this.mutation.withMutationId(id);
+                mutation = this.mutation.withMutationIdAndShardEpoch(idAndEpoch.id, idAndEpoch.epoch);
 
                 // Do not wait for handler completion, since the coordinator is already waiting and we don't want to block the stage
                 handler = new LeaderCallback(id, ackTo);
@@ -543,7 +544,8 @@ public class ForwardedWrite
         Keyspace ks = Keyspace.open(keyspaceName);
         ReplicaPlan.ForWrite plan = ReplicaPlans.forWrite(ks, counterMutation.consistency(), token, ReplicaPlans.writeAll);
 
-        MutationId id = MutationTrackingService.instance().nextMutationId(keyspaceName, token);
+        MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(keyspaceName, token);
+        MutationId id = idAndEpoch.id;
 
         logger.trace("Forwarded counter mutation {}: applying locally with ID and forwarding to other replicas", id);
 
@@ -555,7 +557,7 @@ public class ForwardedWrite
         Mutation result;
         try
         {
-            result = counterMutation.applyCounterMutation(id);
+            result = counterMutation.applyCounterMutation(id, idAndEpoch.epoch);
         }
         catch (Throwable t)
         {

@@ -48,6 +48,9 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.RangesByEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.replication.MutationTrackingService;
+import org.apache.cassandra.replication.MutationTrackingShards;
+import org.apache.cassandra.replication.SealingCoordinator;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.ReplicationParams;
@@ -229,11 +232,17 @@ public class Move extends MultiStepOperation<Epoch>
                                 metadata.directory.endpoint(startMove.nodeId()),
                                 metadata.tokenMap.tokens(startMove.nodeId()),
                                 finishMove.newTokens);
+
+                    // seal the shards obsoleted by PREPARE_MOVE (range splits)
+                    if (MutationTrackingService.isEnabled())
+                        SealingCoordinator.seal(metadata, latestModification);
+
                     ClusterMetadataService.instance().commit(startMove);
                 }
                 catch (Throwable t)
                 {
                     JVMStabilityInspector.inspectThrowable(t);
+                    logger.warn("Exception sealing obsoleted MT shards or committing startMove", t);
                     return continuable();
                 }
                 break;
@@ -241,6 +250,11 @@ public class Move extends MultiStepOperation<Epoch>
                 try
                 {
                     ClusterMetadata metadata = ClusterMetadata.current();
+
+                    // seal the shards obsoleted by START_MOVE at MID_MOVE
+                    if (MutationTrackingService.isEnabled())
+                        SealingCoordinator.seal(metadata, latestModification);
+
                     logger.info("fetching new ranges and streaming old ranges");
                     StreamPlan streamPlan = new StreamPlan(StreamOperation.RELOCATION);
                     Keyspaces keyspaces = Schema.instance.getNonLocalStrategyKeyspaces();
@@ -331,13 +345,18 @@ public class Move extends MultiStepOperation<Epoch>
             case RETIRE_SINGLE_NODE_SEQUENCE:
                 try
                 {
-                    // TODO (required): mutation tracking shard sealing for move is not yet implemented
+                    /*
+                     * Seal the shards obsoleted by FINISH_MOVE: the intermediate, over-replicated shards created during START_MOVE,
+                     * plus the shards over the ranges merged at the moving node's old token.
+                     */
+                    if (MutationTrackingService.isEnabled())
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification);
                     metadata = ClusterMetadataService.instance().commit(retireSequence());
                 }
                 catch (Throwable t)
                 {
                     JVMStabilityInspector.inspectThrowable(t);
-                    logger.warn("Exception committing retireSequence", t);
+                    logger.warn("Exception sealing obsoleted MT shards or committing retireSequence", t);
                     return continuable();
                 }
                 ClusterMetadataService.instance().ensureCMSPlacement(metadata);
@@ -367,6 +386,7 @@ public class Move extends MultiStepOperation<Epoch>
     @Override
     public ClusterMetadata.Transformer cancel(ClusterMetadata metadata)
     {
+        // TODO (expected): reason about shard sealing states at various stages
         DataPlacements placements = metadata.placements;
 
         switch (next)
@@ -385,10 +405,15 @@ public class Move extends MultiStepOperation<Epoch>
                 throw new IllegalStateException("Can't revert move from " + next);
         }
 
+        MutationTrackingShards newShards =
+            metadata.mutationTrackingShards.forUpdatedWritePlacements(
+                metadata.schema, metadata.placements, placements, metadata.directory, metadata.nextEpoch());
+
         LockedRanges newLockedRanges = metadata.lockedRanges.unlock(lockKey);
         return metadata.transformer()
                        .withNodeState(startMove.nodeId(), NodeState.JOINED)
                        .with(placements)
+                       .with(newShards)
                        .with(newLockedRanges);
     }
 

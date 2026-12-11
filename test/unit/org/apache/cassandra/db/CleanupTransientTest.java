@@ -41,6 +41,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.replication.MutationIdAndShardEpoch;
 import org.apache.cassandra.replication.MutationJournal;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.schema.KeyspaceParams;
@@ -160,7 +161,8 @@ public class CleanupTransientTest extends CassandraTestBase
                                     .clustering(COLUMN)
                                     .add(colName, VALUE)
                                     .build();
-            mutation.withMutationId(MutationTrackingService.instance().nextMutationId(cfs.metadata().keyspace, mutation.key().getToken()))
+            MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(cfs.metadata().keyspace, mutation.key().getToken());
+            mutation.withMutationIdAndShardEpoch(idAndEpoch.id, idAndEpoch.epoch)
                     .applyUnsafe();
         }
 

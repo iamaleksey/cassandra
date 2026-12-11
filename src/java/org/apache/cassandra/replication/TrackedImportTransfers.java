@@ -67,7 +67,7 @@ public class TrackedImportTransfers implements Iterable<TrackedImportTransfer>
         SSTableIntervalTree intervals = SSTableIntervalTree.buildSSTableIntervalTree(sstables);
         List<TrackedImportTransfer> transfers = new ArrayList<>();
 
-        shards.forEachShard(shard -> {
+        shards.forEachShard(Shard::isActive, shard -> {
             Range<Token> range = shard.tokenRange();
             Collection<SSTableReader> sstablesForRange = View.sstablesInBounds(range.left.minKeyBound(), range.right.maxKeyBound(), intervals);
             List<Range<Token>> ranges = Collections.singletonList(range);

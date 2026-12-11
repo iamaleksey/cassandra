@@ -153,7 +153,7 @@ public class CoordinatorLogTest
             .clustering("ck")
             .add("value", "value")
             .build()
-            .withMutationId(id);
+            .withMutationIdAndShardEpoch(id, Mutation.NO_SHARD_EPOCH);
     }
 
     @Test

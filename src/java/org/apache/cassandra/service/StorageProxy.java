@@ -142,6 +142,7 @@ import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.replication.MutationId;
+import org.apache.cassandra.replication.MutationIdAndShardEpoch;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.replication.TrackedWriteRequest;
 import org.apache.cassandra.schema.PartitionDenylist;
@@ -188,6 +189,8 @@ import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 import org.apache.cassandra.tracing.Tracing;
@@ -858,7 +861,7 @@ public class StorageProxy implements StorageProxyMBean
                         commit.mutation.id(), ksName, commit.metadata().name, commit.partitionKey());
             Tracing.trace("Stripping mutation ID {} from V2 paxos sendCommit for {}.{} partition {} - keyspace migrated to untracked",
                           commit.mutation.id(), ksName, commit.metadata().name, commit.partitionKey());
-            commit = commit.withMutationId(MutationId.none());
+            commit = commit.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
         }
 
         // Non-tracked keyspaces OR already has mutation ID: fire and forget to target replicas
@@ -1056,7 +1059,7 @@ public class StorageProxy implements StorageProxyMBean
                                 proposal.mutation.id(), keyspaceName, proposal.metadata().name, proposal.partitionKey());
                     Tracing.trace("Stripping mutation ID {} from V1 paxos commit for {}.{} partition {} - keyspace migrated to untracked",
                                   proposal.mutation.id(), keyspaceName, proposal.metadata().name, proposal.partitionKey());
-                    reconciled = proposal.withMutationId(MutationId.none());
+                    reconciled = proposal.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
                 }
 
                 if (shouldBeTracked)
@@ -1104,32 +1107,16 @@ public class StorageProxy implements StorageProxyMBean
         String keyspaceName = proposal.metadata().keyspace;
         Token tk = proposal.partitionKey().getToken();
 
-        // Generate mutation ID for tracked keyspace, preserving the commit subclass
-        MutationId mutationId;
-        boolean mustAllocateMutationId = proposal.mutation.id().isNone();
-        if (mustAllocateMutationId)
-        {
-            mutationId = MutationTrackingService.instance().nextMutationId(keyspaceName, tk);
-            proposal = proposal.withMutationId(mutationId);
-        }
-        else
-        {
-            // A commit that is being resent might already have an ID read out of the system table
-            mutationId = proposal.mutation.id();
-        }
+        if (proposal.mutation.hasShardEpoch())
+            ClusterMetadataService.instance().fetchLogFromCMS(Epoch.create(proposal.mutation.shardEpoch()));
 
         // NOTE: this ReplicaPlan is a lie, this usage of ReplicaPlan could do with being clarified - the selected() collection is essentially (I think) never used
         ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(keyspace, consistencyLevel, tk, ReplicaPlans.writeAll);
         AbstractReplicationStrategy rs = replicaPlan.replicationStrategy();
 
-        // If we are coordinating a new mutation id for the first time then create a TrackedWriteResponseHandler
-        AbstractWriteResponseHandler<?> responseHandler = rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, null, requestTime);
-        responseHandler = TrackedWriteResponseHandler.wrap(responseHandler, mutationId);
+        AbstractWriteResponseHandler<?> responseHandler =
+            rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, null, requestTime);
 
-        // For tracked keyspaces, the local commit MUST execute synchronously BEFORE sending to remote replicas.
-        // This ensures the mutation is written to the journal before any failure callback can trigger
-        // reconciliation via ActiveLogReconciler.
-        Message<Commit> message = Message.outWithFlag(PAXOS_COMMIT_REQ, proposal, MessageFlag.CALL_BACK_ON_FAILURE);
         Replica localReplica = null;
         for (Replica replica : replicaPlan.liveAndDown())
         {
@@ -1140,9 +1127,29 @@ public class StorageProxy implements StorageProxyMBean
             }
         }
 
-        // Execute local commit SYNCHRONOUSLY first to ensure journal write completes
+        // Generate mutation ID for tracked keyspace, preserving the commit subclass
+        MutationId mutationId;
+        boolean mustAllocateMutationId = proposal.mutation.id().isNone();
+        if (mustAllocateMutationId)
+        {
+            MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(keyspaceName, tk);
+            mutationId = idAndEpoch.id;
+            proposal = proposal.withMutationIdAndShardEpoch(mutationId, idAndEpoch.epoch);
+        }
+        else
+        {
+            // A commit that is being resent might already have an ID read out of the system table
+            mutationId = proposal.mutation.id();
+        }
+
+        responseHandler = TrackedWriteResponseHandler.wrap(responseHandler, mutationId);
+        Message<Commit> message = Message.outWithFlag(PAXOS_COMMIT_REQ, proposal, MessageFlag.CALL_BACK_ON_FAILURE);
+
         try
         {
+            // For tracked keyspaces, the local commit MUST execute synchronously BEFORE sending to remote replicas.
+            // This ensures the mutation is written to the journal before any failure callback can trigger
+            // reconciliation via ActiveLogReconciler.
             if (localReplica != null)
             {
                 PaxosState.commitDirect(proposal);

@@ -136,6 +136,7 @@ public class CassandraStreamReceiver implements StreamReceiver
             case BOOTSTRAP:             // bootstrap + replace
             case DECOMMISSION:          // unbootstrap
             case RESTORE_REPLICA_COUNT: // removenode
+            case RELOCATION:            // move
                 return cfs.metadata().replicationType().isTracked();
             default:
                 return false;
@@ -181,7 +182,7 @@ public class CassandraStreamReceiver implements StreamReceiver
              * will error out downstream, during compaction.
              *
              * TODO (required): split partially-reconciled SSTables into reconciled / unreconciled halves
-             *      on the sender, as sketched in SealingCoordinator's MID_REPLACE / MID_LEAVE comments,
+             *      on the sender, as sketched in SealingCoordinator's MID_REPLACE / MID_LEAVE / MID_MOVE comments,
              *      then remove this logic. For unhappy-path follow-up.
              */
             for (SSTableReader reader : finished)
@@ -365,6 +366,7 @@ public class CassandraStreamReceiver implements StreamReceiver
                     case BOOTSTRAP:             // bootstrap + replace
                     case DECOMMISSION:          // unbootstrap
                     case RESTORE_REPLICA_COUNT: // removenode
+                    case RELOCATION:            // move
                         cfs.addSSTablesForTopologyChange(readers);
                         break;
                     default:
