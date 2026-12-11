@@ -61,6 +61,7 @@ public abstract class AbstractMutationVerbHandler<T extends IMutation> implement
         if (message.epoch().isAfter(Epoch.FIRST))
         {
             ClusterMetadata metadata = ClusterMetadata.current();
+            metadata = checkShardEpoch(metadata, message, respondTo);
             metadata = checkTokenOwnership(metadata, message, respondTo);
             metadata = checkSchemaVersion(metadata, message, respondTo);
             metadata = checkReplicationMigration(metadata, message, respondTo);
@@ -79,6 +80,31 @@ public abstract class AbstractMutationVerbHandler<T extends IMutation> implement
     }
 
     abstract void applyMutation(Message<T> message, InetAddressAndPort respondToAddress);
+
+    /**
+     * If the shard the mutation id was allocated from had been created at an epoch this node hasn't
+     * caught up to yet, the write would fail with an UnknownShardException, so we need to catch TCM up
+     * synchronously first.
+     * <p>
+     * TODO (expected): explicitly wait for MTS to also finish executing the post commit MTS handler
+     *  to mirror the shards (MutationTrackingService#hasAppliedShards(epoch))? Until then there is a tiny gap
+     *  where we would be throwing UnknownShardException still.
+     */
+    private ClusterMetadata checkShardEpoch(ClusterMetadata metadata, Message<T> message, InetAddressAndPort respondTo)
+    {
+        if (!(message.payload instanceof Mutation))
+            return metadata;
+
+        Mutation mutation = (Mutation) message.payload;
+        if (!mutation.hasShardEpoch())
+            return metadata;
+
+        Epoch shardEpoch = Epoch.create(mutation.shardEpoch());
+        if (shardEpoch.isAfter(metadata.epoch))
+            metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(metadata, respondTo, shardEpoch);
+
+        return metadata;
+    }
 
     private ClusterMetadata checkTokenOwnership(ClusterMetadata metadata, Message<T> message, InetAddressAndPort respondTo)
     {
