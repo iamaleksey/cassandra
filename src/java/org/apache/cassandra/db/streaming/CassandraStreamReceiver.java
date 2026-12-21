@@ -361,18 +361,8 @@ public class CassandraStreamReceiver implements StreamReceiver
                     return;
                 }
 
-                switch (session.streamOperation())
-                {
-                    case BOOTSTRAP:             // bootstrap + replace
-                    case DECOMMISSION:          // unbootstrap
-                    case RESTORE_REPLICA_COUNT: // removenode
-                    case RELOCATION:            // move
-                        cfs.addSSTablesForTopologyChange(readers);
-                        break;
-                    default:
-                        cfs.addSSTables(readers);
-                        break;
-                }
+                // TODO (expected): validate that all offsets belong to known shards
+                cfs.addSSTables(readers);
 
                 Consumer<Integer> onRowCacheInvalidation = invalidatedKeys -> {
                     logger.debug("[Stream #{}] Invalidated {} row cache entries on table {}.{} after stream " +

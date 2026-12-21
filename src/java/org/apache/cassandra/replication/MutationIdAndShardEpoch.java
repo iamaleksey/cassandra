@@ -17,12 +17,14 @@
  */
 package org.apache.cassandra.replication;
 
+import org.apache.cassandra.tcm.Epoch;
+
 public final class MutationIdAndShardEpoch
 {
     public final MutationId id;
-    public final long epoch;
+    public final Epoch epoch;
 
-    MutationIdAndShardEpoch(MutationId id, long epoch)
+    MutationIdAndShardEpoch(MutationId id, Epoch epoch)
     {
         this.id = id;
         this.epoch = epoch;

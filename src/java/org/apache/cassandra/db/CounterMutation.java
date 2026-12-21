@@ -56,6 +56,7 @@ import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.replication.MutationId;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.CacheService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.CounterId;
 import org.apache.cassandra.utils.FBUtilities;
@@ -90,7 +91,7 @@ public class CounterMutation implements IMutation
     }
 
     @Override
-    public CounterMutation withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
+    public CounterMutation withMutationIdAndShardEpoch(MutationId mutationId, Epoch shardEpoch)
     {
         return new CounterMutation(mutation.withMutationIdAndShardEpoch(mutationId, shardEpoch), consistency);
     }
@@ -176,7 +177,7 @@ public class CounterMutation implements IMutation
      * @param shardEpoch the epoch of the shard that allocated {@code mutationId}
      * @return the applied resulting Mutation (with ID and shard epoch if provided)
      */
-    public Mutation applyCounterMutation(MutationId mutationId, long shardEpoch) throws WriteTimeoutException
+    public Mutation applyCounterMutation(MutationId mutationId, Epoch shardEpoch) throws WriteTimeoutException
     {
         Mutation.PartitionUpdateCollector resultBuilder =
             new Mutation.PartitionUpdateCollector(mutationId, shardEpoch, getKeyspaceName(), key());

@@ -26,7 +26,6 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.EmbeddableSinglePartitionReadCommand;
-import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -44,6 +43,7 @@ import org.apache.cassandra.service.reads.tracked.TrackedRead.Id;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher.RequestTime;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -88,7 +88,7 @@ public class PaxosCommitAndPrepare
                         commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
             Tracing.trace("Stripping mutation ID {} from PaxosCommitAndPrepare for {}.{} partition {} - keyspace migrated to untracked",
                           commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
-            commit = commit.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
+            commit = commit.withMutationIdAndShardEpoch(MutationId.none(), Epoch.EMPTY);
         }
 
         if (shouldBeTracked)

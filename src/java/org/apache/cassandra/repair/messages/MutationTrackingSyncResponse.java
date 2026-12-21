@@ -37,6 +37,7 @@ import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.Offsets;
 import org.apache.cassandra.replication.Version;
 import org.apache.cassandra.replication.VersionedSerializer;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.CollectionSerializers;
 
 /**
@@ -47,8 +48,6 @@ import org.apache.cassandra.utils.CollectionSerializers;
  */
 public class MutationTrackingSyncResponse extends RepairMessage
 {
-    public static final long UNKNOWN_SINCE_EPOCH = Long.MIN_VALUE;
-
     /** Per-shard witnessed offsets: shard key -> (logId -> offsets) */
     public final Map<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> offsetsByShard;
 
@@ -109,7 +108,7 @@ public class MutationTrackingSyncResponse extends RepairMessage
                 for (Map.Entry<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> entry : response.offsetsByShard.entrySet())
                 {
                     AbstractBounds.tokenSerializer.serialize(entry.getKey().range, out, version.messagingVersion());
-                    out.writeLong(entry.getKey().sinceEpoch);
+                    out.writeUnsignedVInt(entry.getKey().sinceEpoch);
                     offsetsMapSerializer.serialize(entry.getValue(), out, version.messagingVersion());
                 }
             }
@@ -133,7 +132,7 @@ public class MutationTrackingSyncResponse extends RepairMessage
                 for (int i = 0; i < size; i++)
                 {
                     Range<Token> range = (Range<Token>) AbstractBounds.tokenSerializer.deserialize(in, IPartitioner.global(), version.messagingVersion());
-                    long sinceEpoch = in.readLong();
+                    long sinceEpoch = in.readUnsignedVInt();
                     offsetsByShard.put(new ShardKey(range, sinceEpoch), offsetsMapSerializer.deserialize(in, version.messagingVersion()));
                 }
             }
@@ -141,7 +140,7 @@ public class MutationTrackingSyncResponse extends RepairMessage
             {
                 Map<AbstractBounds<Token>, Map<CoordinatorLogId, Offsets.Immutable>> raw =
                     CollectionSerializers.deserializeMap(in, version.messagingVersion(), AbstractBounds.tokenSerializer, offsetsMapSerializer);
-                raw.forEach((range, offsets) -> offsetsByShard.put(new ShardKey((Range<Token>) range, UNKNOWN_SINCE_EPOCH), offsets));
+                raw.forEach((range, offsets) -> offsetsByShard.put(new ShardKey((Range<Token>) range, Epoch.EMPTY.getEpoch()), offsets));
             }
             return new MutationTrackingSyncResponse(desc, offsetsByShard);
         }
@@ -156,7 +155,7 @@ public class MutationTrackingSyncResponse extends RepairMessage
                 for (Map.Entry<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> entry : response.offsetsByShard.entrySet())
                 {
                     size += AbstractBounds.tokenSerializer.serializedSize(entry.getKey().range, version.messagingVersion());
-                    size += TypeSizes.sizeof(entry.getKey().sinceEpoch);
+                    size += TypeSizes.sizeofUnsignedVInt(entry.getKey().sinceEpoch);
                     size += offsetsMapSerializer.serializedSize(entry.getValue(), version.messagingVersion());
                 }
             }

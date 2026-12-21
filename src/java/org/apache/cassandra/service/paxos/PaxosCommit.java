@@ -178,7 +178,7 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
                         commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
             Tracing.trace("Stripping mutation ID {} from PaxosCommit for {}.{} partition {} - keyspace migrated to untracked",
                           commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
-            commitToUse = commit.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
+            commitToUse = commit.withMutationIdAndShardEpoch(MutationId.none(), Epoch.EMPTY);
         }
 
         this.tracked = isTracked;
@@ -295,7 +295,7 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
     void start(EndpointsForToken allLive, EndpointsForToken allDown, boolean isUrgent, boolean async)
     {
         if (commit.mutation.hasShardEpoch())
-            ClusterMetadataService.instance().fetchLogFromCMS(Epoch.create(commit.mutation.shardEpoch()));
+            ClusterMetadataService.instance().fetchLogFromCMS(commit.mutation.shardEpoch());
 
         Message<Agreed> commitMessage = Message.out(PAXOS_COMMIT_REQ, commit, isUrgent);
 
@@ -534,8 +534,8 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
             Agreed agreed = message.payload;
             ClusterMetadata metadata = ClusterMetadata.current();
 
-            if (agreed.mutation.hasShardEpoch())
-                metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(metadata, message.from(), Epoch.create(agreed.mutation.shardEpoch()));
+            if (agreed.mutation.hasShardEpoch() && agreed.mutation.shardEpoch().isAfter(metadata.epoch))
+                metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(metadata, message.from(), agreed.mutation.shardEpoch());
 
             boolean coordinatorSaysTracked = !agreed.mutation.id().isNone();
             MigrationRouter.checkPaxosCommitMigration(metadata, message, message.from(),

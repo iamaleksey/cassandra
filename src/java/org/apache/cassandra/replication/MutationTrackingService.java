@@ -180,7 +180,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
     // TODO (consider): move these two out and refactor to remove unnecessary CHMs, and probably shardLock
     private volatile ImmutableMap<String, KeyspaceShards> keyspaceShards = ImmutableMap.of();
     private final ConcurrentHashMap<CoordinatorLogId, Shard> log2ShardMap = new ConcurrentHashMap<>();
-    private final ChangeListener tcmListener;
+    private final ChangeListener metadataListener;
 
     // The latest shards successfully mirrored by onNewClusterMetadata; updates with shards last modified
     // at or before lastAppliedShards.lastModified are skipped
@@ -220,7 +220,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
     private MutationTrackingService()
     {
-        this.tcmListener = new ChangeListener()
+        this.metadataListener = new ChangeListener()
         {
             @Override
             public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
@@ -235,7 +235,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         if (started)
             return;
 
-        ClusterMetadata metadata = register.apply(tcmListener);
+        ClusterMetadata metadata = register.apply(metadataListener);
 
         initHostLogId(metadata);
 
@@ -319,7 +319,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
     public void registerMetadataListener()
     {
-        ClusterMetadataService.instance().log().addListener(tcmListener);
+        ClusterMetadataService.instance().log().addListener(metadataListener);
     }
 
     public boolean isStarted()
@@ -329,7 +329,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
     private void shutdownBlocking() throws InterruptedException
     {
-        ClusterMetadataService.instance().log().removeListener(tcmListener);
+        ClusterMetadataService.instance().log().removeListener(metadataListener);
         activeReconciler.shutdownBlocking();
         executor.shutdown();
         if (!executor.awaitTermination(1, TimeUnit.MINUTES))
@@ -564,7 +564,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             return new TrackedWrite(shard, mutation);
 
         String msg = mutation.hasShardEpoch()
-                   ? format("Could not find shard for coordinator log %s in keyspace %s at token %s and shard epoch %d",
+                   ? format("Could not find shard for coordinator log %s in keyspace %s at token %s and shard epoch %s",
                             logId, mutation.getKeyspaceName(), mutation.key().getToken(), mutation.shardEpoch())
                    : format("Could not find shard for coordinator log %s in keyspace %s",
                             logId, mutation.getKeyspaceName());
@@ -620,7 +620,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         {
             KeyspaceShards shards = keyspaceShards.get(mutation.getKeyspaceName());
             Shard shard = shards != null
-                        ? shards.getCovering(mutation.key().getToken(), mutation.shardEpoch())
+                        ? shards.getCovering(mutation.key().getToken(), mutation.shardEpoch().getEpoch())
                         : null;
             if (null != shard)
                 shard.getOrCreate(mutation.id().asLogId());
@@ -1164,6 +1164,8 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             return;
 
         NodeId myNodeId = next.myNodeId();
+        // TODO (expected): once rebased onto trunk, replace with `myNodeId == NodeId.UNREGISTERED`,
+        //  as `myNodeId()` can no longer return `null` there.
         if (myNodeId == null)
             return;
         int localNodeId = myNodeId.id();
@@ -1176,10 +1178,10 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         try
         {
             Map<String, ? extends Map<ShardKey, ShardValue>> applied = lastAppliedShards.keyspaces;
-            Map<String, ? extends Map<ShardKey, ShardValue>> inTCM = next.mutationTrackingShards.keyspaces;
-            ImmutableMap.Builder<String, KeyspaceShards> builder = ImmutableMap.builderWithExpectedSize(inTCM.size());
+            Map<String, ? extends Map<ShardKey, ShardValue>> upcoming = next.mutationTrackingShards.keyspaces;
+            ImmutableMap.Builder<String, KeyspaceShards> builder = ImmutableMap.builderWithExpectedSize(upcoming.size());
 
-            inTCM.forEach((keyspace, shards) -> {
+            upcoming.forEach((keyspace, shards) -> {
                 // TODO (expected): Implement shard deletion for tracked -> untracked migration completion (CASSANDRA-20955)
                 if (isBeingDisabled(applied.get(keyspace), shards))
                     evictSegmentReferences(keyspace);
@@ -1193,7 +1195,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
             // clean up all entries from log->shard index for keyspaces that have been dropped
             keyspaceShards.forEach((keyspace, shards) -> {
-                if (!inTCM.containsKey(keyspace))
+                if (!upcoming.containsKey(keyspace))
                     shards.forEachShard(shard -> shard.forEachLog(this::onDroppedLog));
             });
 
@@ -1415,9 +1417,9 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
                 throw new CoordinatorBehindException(format("Latest local shard %s covering token %s is %s; write plan must be stale",
                                                             shard, token, shard.state()));
              // only attach the shard epoch if every node is known to understand it
-            long shardEpoch = Version.getClusterSafeVersion().isAtLeast(Version.V2)
-                            ? shard.sinceEpoch
-                            : Mutation.NO_SHARD_EPOCH;
+            Epoch shardEpoch = Version.getClusterSafeVersion().isAtLeast(Version.V2)
+                             ? Epoch.create(shard.sinceEpoch)
+                             : Epoch.EMPTY;
             return new MutationIdAndShardEpoch(shard.nextMutationId(), shardEpoch);
         }
 

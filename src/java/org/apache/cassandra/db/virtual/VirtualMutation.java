@@ -46,6 +46,7 @@ import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.replication.MutationId;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.Epoch;
 
 /**
  * A specialised IMutation implementation for virtual keyspaces.
@@ -106,7 +107,7 @@ public final class VirtualMutation implements IMutation
     }
 
     @Override
-    public IMutation withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
+    public IMutation withMutationIdAndShardEpoch(MutationId mutationId, Epoch shardEpoch)
     {
         throw new IllegalArgumentException("MutationId cannot be used for virtual mutations");
     }

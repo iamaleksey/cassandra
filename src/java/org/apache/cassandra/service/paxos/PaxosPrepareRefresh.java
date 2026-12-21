@@ -27,7 +27,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
@@ -51,6 +50,7 @@ import org.apache.cassandra.service.paxos.Commit.Committed;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
@@ -126,7 +126,7 @@ public class PaxosPrepareRefresh implements RequestCallbackWithFailure<PaxosPrep
                         commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
             Tracing.trace("Stripping mutation ID {} from PaxosPrepareRefresh for {}.{} partition {} - keyspace migrated to untracked",
                           commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
-            updateSendMessage(commit.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH));
+            updateSendMessage(commit.withMutationIdAndShardEpoch(MutationId.none(), Epoch.EMPTY));
         }
 
         dispatchRefresh(refresh, tracked);

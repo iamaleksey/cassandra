@@ -400,7 +400,7 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
                 {
                     Token.metadataSerializer.serialize(shard.getKey().range.left, out, partitioner, version);
                     Token.metadataSerializer.serialize(shard.getKey().range.right, out, partitioner, version);
-                    out.writeVInt(shard.getKey().sinceEpoch);
+                    out.writeUnsignedVInt(shard.getKey().sinceEpoch);
                     out.writeByte(shard.getValue().state.id);
                     out.writeUnsignedVInt(shard.getValue().sealingEpoch);
                     out.writeUnsignedVInt(shard.getValue().sealedEpoch);
@@ -424,7 +424,7 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
                 {
                     Range<Token> range = new Range<>(Token.metadataSerializer.deserialize(in, partitioner, version),
                                                      Token.metadataSerializer.deserialize(in, partitioner, version));
-                    long sinceEpoch = in.readVInt();
+                    long sinceEpoch = in.readUnsignedVInt();
                     ShardState state = ShardState.fromId(in.readByte());
                     long sealingEpoch = in.readUnsignedVInt();
                     long sealedEpoch = in.readUnsignedVInt();
@@ -449,7 +449,7 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
                 {
                     size += Token.metadataSerializer.serializedSize(shard.getKey().range.left, partitioner, version);
                     size += Token.metadataSerializer.serializedSize(shard.getKey().range.right, partitioner, version);
-                    size += TypeSizes.sizeofVInt(shard.getKey().sinceEpoch);
+                    size += TypeSizes.sizeofUnsignedVInt(shard.getKey().sinceEpoch);
                     size += TypeSizes.BYTE_SIZE;
                     size += TypeSizes.sizeofUnsignedVInt(shard.getValue().sealingEpoch);
                     size += TypeSizes.sizeofUnsignedVInt(shard.getValue().sealedEpoch);

@@ -38,6 +38,7 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.junit.Assert.assertEquals;
@@ -153,7 +154,7 @@ public class CoordinatorLogTest
             .clustering("ck")
             .add("value", "value")
             .build()
-            .withMutationIdAndShardEpoch(id, Mutation.NO_SHARD_EPOCH);
+            .withMutationIdAndShardEpoch(id, Epoch.EMPTY);
     }
 
     @Test

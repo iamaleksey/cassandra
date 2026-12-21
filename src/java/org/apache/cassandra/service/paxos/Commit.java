@@ -40,6 +40,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.replication.MutationId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.Epoch;
 
 import static org.apache.cassandra.db.SystemKeyspace.legacyPaxosTtlSec;
 import static org.apache.cassandra.service.paxos.Commit.CompareResult.AFTER;
@@ -96,7 +97,7 @@ public class Commit
         }
 
         @Override
-        public Proposal withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
+        public Proposal withMutationIdAndShardEpoch(MutationId mutationId, Epoch shardEpoch)
         {
             return new Proposal(ballot, makeMutation(mutationId, shardEpoch));
         }
@@ -153,7 +154,7 @@ public class Commit
         }
 
         @Override
-        public Accepted withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
+        public Accepted withMutationIdAndShardEpoch(MutationId mutationId, Epoch shardEpoch)
         {
             return new Accepted(ballot, makeMutation(mutationId, shardEpoch));
         }
@@ -198,7 +199,7 @@ public class Commit
         }
 
         @Override
-        public AcceptedWithTTL withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
+        public AcceptedWithTTL withMutationIdAndShardEpoch(MutationId mutationId, Epoch shardEpoch)
         {
             return new AcceptedWithTTL(ballot, makeMutation(mutationId, shardEpoch), localDeletionTime);
         }
@@ -225,7 +226,7 @@ public class Commit
         }
 
         @Override
-        public Agreed withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
+        public Agreed withMutationIdAndShardEpoch(MutationId mutationId, Epoch shardEpoch)
         {
             return new Agreed(ballot, makeMutation(mutationId, shardEpoch));
         }
@@ -274,7 +275,7 @@ public class Commit
         }
 
         @Override
-        public Committed withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
+        public Committed withMutationIdAndShardEpoch(MutationId mutationId, Epoch shardEpoch)
         {
             return new Committed(ballot, makeMutation(mutationId, shardEpoch));
         }
@@ -319,7 +320,7 @@ public class Commit
         }
 
         @Override
-        public CommittedWithTTL withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
+        public CommittedWithTTL withMutationIdAndShardEpoch(MutationId mutationId, Epoch shardEpoch)
         {
             return new CommittedWithTTL(ballot, makeMutation(mutationId, shardEpoch), localDeletionTime);
         }
@@ -432,9 +433,9 @@ public class Commit
         return mutation;
     }
 
-    public Mutation makeMutation(MutationId mutationId, long shardEpoch)
+    public Mutation makeMutation(MutationId mutationId, Epoch shardEpoch)
     {
-        if (mutation.id().equals(mutationId) && mutation.shardEpoch() == shardEpoch)
+        if (mutation.id().equals(mutationId) && mutation.shardEpoch().equals(shardEpoch))
             return mutation;
 
         PartitionUpdate update = mutation.getOnlyUpdate();
@@ -445,7 +446,7 @@ public class Commit
      * Creates a copy of this Commit with a new mutation ID.
      * Subclasses override to preserve their concrete type.
      */
-    public Commit withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
+    public Commit withMutationIdAndShardEpoch(MutationId mutationId, Epoch shardEpoch)
     {
         return new Commit(ballot, makeMutation(mutationId, shardEpoch));
     }

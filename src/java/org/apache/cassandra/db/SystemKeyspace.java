@@ -1623,7 +1623,7 @@ public final class SystemKeyspace
         // We always erase the last proposal (with the commit timestamp to no erase more recent proposal in case the commit is old)
         // even though that's really just an optimization  since SP.beginAndRepairPaxos will exclude accepted proposal older than the mrc.
         ByteBuffer mutationIdBytes = commit.mutation.id().isNone() ? null : commit.mutation.id().toByteBuffer();
-        Long shardEpoch = commit.mutation.hasShardEpoch() ? commit.mutation.shardEpoch() : null;
+        Long shardEpoch = commit.mutation.hasShardEpoch() ? commit.mutation.shardEpoch().getEpoch() : null;
 
         if (commit instanceof Commit.CommittedWithTTL)
         {

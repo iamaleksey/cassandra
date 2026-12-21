@@ -143,6 +143,13 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement
                                                     .get(proposed.params.replication)
                                                     .writes;
 
+        /*
+         * We cannot simply return `after.equivalentTo(before)`,
+         * as that would entail full `Replica` comparisons, including `full` flag,
+         * and for mutation tracking purposes here we explicitly don't care if a full
+         * replica becomes a witness (and vice versa) - it doesn't affect write placements.
+         */
+
         if (!before.ranges.equals(after.ranges))
             return false;
 

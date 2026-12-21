@@ -37,6 +37,7 @@ import org.apache.cassandra.replication.CoordinatorLogId;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.Offsets;
 import org.apache.cassandra.replication.Version;
+import org.apache.cassandra.tcm.Epoch;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -86,10 +87,10 @@ public class MutationTrackingSyncResponseTest
         Map<CoordinatorLogId, Offsets.Immutable> mergedA = new LinkedHashMap<>(generation5);
         mergedA.putAll(generation9);
         assertThat(roundtripped.offsetsByShard)
-            .containsOnlyKeys(new ShardKey(RANGE_A, MutationTrackingSyncResponse.UNKNOWN_SINCE_EPOCH),
-                              new ShardKey(RANGE_B, MutationTrackingSyncResponse.UNKNOWN_SINCE_EPOCH))
-            .containsEntry(new ShardKey(RANGE_A, MutationTrackingSyncResponse.UNKNOWN_SINCE_EPOCH), mergedA)
-            .containsEntry(new ShardKey(RANGE_B, MutationTrackingSyncResponse.UNKNOWN_SINCE_EPOCH), rangeB);
+            .containsOnlyKeys(new ShardKey(RANGE_A, Epoch.EMPTY.getEpoch()),
+                              new ShardKey(RANGE_B, Epoch.EMPTY.getEpoch()))
+            .containsEntry(new ShardKey(RANGE_A, Epoch.EMPTY.getEpoch()), mergedA)
+            .containsEntry(new ShardKey(RANGE_B, Epoch.EMPTY.getEpoch()), rangeB);
     }
 
     private static MutationTrackingSyncResponse roundtrip(MutationTrackingSyncResponse response, Version version) throws IOException

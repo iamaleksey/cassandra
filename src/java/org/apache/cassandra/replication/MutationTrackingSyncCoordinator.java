@@ -51,6 +51,7 @@ import org.apache.cassandra.repair.messages.MutationTrackingSyncResponse;
 import org.apache.cassandra.repair.messages.RepairMessage;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
@@ -335,7 +336,7 @@ public class MutationTrackingSyncCoordinator
         {
             ShardKey key = entry.getKey();
             ShardSyncState state;
-            if (key.sinceEpoch != MutationTrackingSyncResponse.UNKNOWN_SINCE_EPOCH)
+            if (key.sinceEpoch != Epoch.EMPTY.getEpoch())
             {
                 state = shardStates.get(key);
             }

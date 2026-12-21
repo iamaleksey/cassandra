@@ -56,6 +56,7 @@ import org.apache.cassandra.service.paxos.Commit.Accepted;
 import org.apache.cassandra.service.paxos.Commit.AcceptedWithTTL;
 import org.apache.cassandra.service.paxos.Commit.Committed;
 import org.apache.cassandra.service.paxos.Commit.CommittedWithTTL;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.JVMStabilityInspector;
@@ -127,7 +128,7 @@ public class PaxosRows
 
         // Read mutation ID if present
         MutationId mutationId = getMutationId(row);
-        long shardEpoch = mutationId.isNone() ? Mutation.NO_SHARD_EPOCH : getShardEpoch(row);
+        Epoch shardEpoch = mutationId.isNone() ? Epoch.EMPTY : getShardEpoch(row);
         Mutation mutation = new Mutation(mutationId, shardEpoch, update, PotentialTxnConflicts.ALLOW);
 
         if (overrideTtlSeconds > 0) return new CommittedWithTTL(ballot, mutation, TimeUnit.MICROSECONDS.toSeconds(ballotCell.timestamp()) + overrideTtlSeconds);
@@ -143,12 +144,12 @@ public class PaxosRows
         return MutationId.fromByteBuffer(cell.buffer());
     }
 
-    private static long getShardEpoch(Row row)
+    private static Epoch getShardEpoch(Row row)
     {
         Cell cell = row.getCell(COMMIT_SHARD_EPOCH);
         if (cell == null)
-            return Mutation.NO_SHARD_EPOCH;
-        return LongType.instance.compose(cell.value(), cell.accessor());
+            return Epoch.EMPTY;
+        return Epoch.create(LongType.instance.compose(cell.value(), cell.accessor()));
     }
 
     public static TableId getTableId(Row row)

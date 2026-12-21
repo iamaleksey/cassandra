@@ -861,7 +861,7 @@ public class StorageProxy implements StorageProxyMBean
                         commit.mutation.id(), ksName, commit.metadata().name, commit.partitionKey());
             Tracing.trace("Stripping mutation ID {} from V2 paxos sendCommit for {}.{} partition {} - keyspace migrated to untracked",
                           commit.mutation.id(), ksName, commit.metadata().name, commit.partitionKey());
-            commit = commit.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
+            commit = commit.withMutationIdAndShardEpoch(MutationId.none(), Epoch.EMPTY);
         }
 
         // Non-tracked keyspaces OR already has mutation ID: fire and forget to target replicas
@@ -1059,7 +1059,7 @@ public class StorageProxy implements StorageProxyMBean
                                 proposal.mutation.id(), keyspaceName, proposal.metadata().name, proposal.partitionKey());
                     Tracing.trace("Stripping mutation ID {} from V1 paxos commit for {}.{} partition {} - keyspace migrated to untracked",
                                   proposal.mutation.id(), keyspaceName, proposal.metadata().name, proposal.partitionKey());
-                    reconciled = proposal.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH);
+                    reconciled = proposal.withMutationIdAndShardEpoch(MutationId.none(), Epoch.EMPTY);
                 }
 
                 if (shouldBeTracked)
@@ -1108,7 +1108,7 @@ public class StorageProxy implements StorageProxyMBean
         Token tk = proposal.partitionKey().getToken();
 
         if (proposal.mutation.hasShardEpoch())
-            ClusterMetadataService.instance().fetchLogFromCMS(Epoch.create(proposal.mutation.shardEpoch()));
+            ClusterMetadataService.instance().fetchLogFromCMS(proposal.mutation.shardEpoch());
 
         // NOTE: this ReplicaPlan is a lie, this usage of ReplicaPlan could do with being clarified - the selected() collection is essentially (I think) never used
         ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(keyspace, consistencyLevel, tk, ReplicaPlans.writeAll);

@@ -62,8 +62,9 @@ public abstract class AbstractMutationVerbHandler<T extends IMutation> implement
         {
             ClusterMetadata metadata = ClusterMetadata.current();
             metadata = checkShardEpoch(metadata, message, respondTo);
-            metadata = checkTokenOwnership(metadata, message, respondTo);
+            // check schema version first to make sure we can catch up if we're behind
             metadata = checkSchemaVersion(metadata, message, respondTo);
+            metadata = checkTokenOwnership(metadata, message, respondTo);
             metadata = checkReplicationMigration(metadata, message, respondTo);
         }
 
@@ -99,9 +100,8 @@ public abstract class AbstractMutationVerbHandler<T extends IMutation> implement
         if (!mutation.hasShardEpoch())
             return metadata;
 
-        Epoch shardEpoch = Epoch.create(mutation.shardEpoch());
-        if (shardEpoch.isAfter(metadata.epoch))
-            metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(metadata, respondTo, shardEpoch);
+        if (mutation.shardEpoch().isAfter(metadata.epoch))
+            metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(metadata, respondTo, mutation.shardEpoch());
 
         return metadata;
     }

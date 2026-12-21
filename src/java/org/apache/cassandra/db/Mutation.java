@@ -61,6 +61,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.AbstractWriteResponseHandler;
 import org.apache.cassandra.service.paxos.Commit.Commitable;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -78,10 +79,8 @@ public class Mutation implements IMutation, Supplier<Mutation>, Commitable
     public static final int HAS_MUTATION_ID = 0x02;
     public static final int HAS_SHARD_EPOCH = 0x04;
 
-    public static final long NO_SHARD_EPOCH = 0;
-
     private final MutationId id;
-    private final long shardEpoch;
+    private final Epoch shardEpoch;
     // todo this is redundant
     // when we remove it, also restore SerializationsTest.testMutationRead to not regenerate new Mutations each test
     private final String keyspaceName;
@@ -126,32 +125,32 @@ public class Mutation implements IMutation, Supplier<Mutation>, Commitable
 
     public Mutation(MutationId id, PartitionUpdate update, PotentialTxnConflicts potentialTxnConflicts)
     {
-        this(id, NO_SHARD_EPOCH, update, potentialTxnConflicts);
+        this(id, Epoch.EMPTY, update, potentialTxnConflicts);
     }
 
-    public Mutation(MutationId id, long shardEpoch, PartitionUpdate update, PotentialTxnConflicts potentialTxnConflicts)
+    public Mutation(MutationId id, Epoch shardEpoch, PartitionUpdate update, PotentialTxnConflicts potentialTxnConflicts)
     {
         this(id, shardEpoch, update.metadata().keyspace, update.partitionKey(), ImmutableMap.of(update.metadata().id, update), approxTime.now(), update.metadata().params.cdc, potentialTxnConflicts);
     }
 
     public Mutation(MutationId id, String keyspaceName, DecoratedKey key, ImmutableMap<TableId, PartitionUpdate> modifications, long approxCreatedAtNanos, PotentialTxnConflicts potentialTxnConflicts)
     {
-        this(id, NO_SHARD_EPOCH, keyspaceName, key, modifications, approxCreatedAtNanos, potentialTxnConflicts);
+        this(id, Epoch.EMPTY, keyspaceName, key, modifications, approxCreatedAtNanos, potentialTxnConflicts);
     }
 
-    public Mutation(MutationId id, long shardEpoch, String keyspaceName, DecoratedKey key, ImmutableMap<TableId, PartitionUpdate> modifications, long approxCreatedAtNanos, PotentialTxnConflicts potentialTxnConflicts)
+    public Mutation(MutationId id, Epoch shardEpoch, String keyspaceName, DecoratedKey key, ImmutableMap<TableId, PartitionUpdate> modifications, long approxCreatedAtNanos, PotentialTxnConflicts potentialTxnConflicts)
     {
         this(id, shardEpoch, keyspaceName, key, modifications, approxCreatedAtNanos, cdcEnabled(modifications.values()), potentialTxnConflicts);
     }
 
     public Mutation(MutationId id, String keyspaceName, DecoratedKey key, ImmutableMap<TableId, PartitionUpdate> modifications, long approxCreatedAtNanos, boolean cdcEnabled, PotentialTxnConflicts potentialTxnConflicts)
     {
-        this(id, NO_SHARD_EPOCH, keyspaceName, key, modifications, approxCreatedAtNanos, cdcEnabled, potentialTxnConflicts);
+        this(id, Epoch.EMPTY, keyspaceName, key, modifications, approxCreatedAtNanos, cdcEnabled, potentialTxnConflicts);
     }
 
-    public Mutation(MutationId id, long shardEpoch, String keyspaceName, DecoratedKey key, ImmutableMap<TableId, PartitionUpdate> modifications, long approxCreatedAtNanos, boolean cdcEnabled, PotentialTxnConflicts potentialTxnConflicts)
+    public Mutation(MutationId id, Epoch shardEpoch, String keyspaceName, DecoratedKey key, ImmutableMap<TableId, PartitionUpdate> modifications, long approxCreatedAtNanos, boolean cdcEnabled, PotentialTxnConflicts potentialTxnConflicts)
     {
-        Preconditions.checkArgument(shardEpoch == NO_SHARD_EPOCH || (shardEpoch > 0 && !id.isNone()),
+        Preconditions.checkArgument(shardEpoch != null && (shardEpoch.equals(Epoch.EMPTY) || (shardEpoch.isAfter(Epoch.EMPTY) && !id.isNone())),
                                     "Invalid shard epoch %s for mutation id %s", shardEpoch, id);
         this.id = id;
         this.shardEpoch = shardEpoch;
@@ -169,18 +168,18 @@ public class Mutation implements IMutation, Supplier<Mutation>, Commitable
         return id;
     }
 
-    public long shardEpoch()
+    public Epoch shardEpoch()
     {
         return shardEpoch;
     }
 
     public boolean hasShardEpoch()
     {
-        return shardEpoch != NO_SHARD_EPOCH;
+        return !shardEpoch.equals(Epoch.EMPTY);
     }
 
     @Override
-    public Mutation withMutationIdAndShardEpoch(MutationId mutationId, long shardEpoch)
+    public Mutation withMutationIdAndShardEpoch(MutationId mutationId, Epoch shardEpoch)
     {
         return new Mutation(mutationId, shardEpoch, keyspaceName, key, modifications, approxCreatedAtNanos, cdcEnabled, potentialTxnConflicts);
     }
@@ -656,7 +655,7 @@ public class Mutation implements IMutation, Supplier<Mutation>, Commitable
                 MutationId.serializer.serialize(mutation.id, out);
 
             if (hasShardEpoch)
-                out.writeUnsignedVInt(mutation.shardEpoch);
+                Epoch.serializer.serialize(mutation.shardEpoch, out);
 
             Map<TableId, PartitionUpdate> modifications = mutation.modifications;
 
@@ -691,7 +690,7 @@ public class Mutation implements IMutation, Supplier<Mutation>, Commitable
                 }
 
                 MutationId id = hasMutationId ? MutationId.serializer.deserialize(teeIn) : MutationId.none();
-                long shardEpoch = hasShardEpoch ? teeIn.readUnsignedVInt() : NO_SHARD_EPOCH;
+                Epoch shardEpoch = hasShardEpoch ? Epoch.serializer.deserialize(teeIn) : Epoch.EMPTY;
 
                 int size = teeIn.readUnsignedVInt32();
                 assert size > 0;
@@ -873,7 +872,7 @@ public class Mutation implements IMutation, Supplier<Mutation>, Commitable
                     size += MutationId.serializer.serializedSize(mutation.id);
 
                 if (version >= VERSION_61 && mutation.hasShardEpoch())
-                    size += TypeSizes.sizeofUnsignedVInt(mutation.shardEpoch);
+                    size += Epoch.serializer.serializedSize(mutation.shardEpoch);
 
                 size += TypeSizes.sizeofUnsignedVInt(mutation.modifications.size());
                 for (PartitionUpdate partitionUpdate : mutation.modifications.values())
@@ -891,7 +890,7 @@ public class Mutation implements IMutation, Supplier<Mutation>, Commitable
     {
         private final ImmutableMap.Builder<TableId, PartitionUpdate> modifications = new ImmutableMap.Builder<>();
         private final MutationId mutationId;
-        private final long shardEpoch;
+        private final Epoch shardEpoch;
         private final String keyspaceName;
         private final DecoratedKey key;
         private final long approxCreatedAtNanos = approxTime.now();
@@ -901,20 +900,20 @@ public class Mutation implements IMutation, Supplier<Mutation>, Commitable
 
         public PartitionUpdateCollector(MutationId mutationId, String keyspaceName, DecoratedKey key)
         {
-            this(mutationId, NO_SHARD_EPOCH, keyspaceName, key);
+            this(mutationId, Epoch.EMPTY, keyspaceName, key);
         }
 
-        public PartitionUpdateCollector(MutationId mutationId, long shardEpoch, String keyspaceName, DecoratedKey key)
+        public PartitionUpdateCollector(MutationId mutationId, Epoch shardEpoch, String keyspaceName, DecoratedKey key)
         {
             this(mutationId, shardEpoch, keyspaceName, key, PotentialTxnConflicts.DISALLOW);
         }
 
         public PartitionUpdateCollector(MutationId mutationId, String keyspaceName, DecoratedKey key, PotentialTxnConflicts potentialTxnConflicts)
         {
-            this(mutationId, NO_SHARD_EPOCH, keyspaceName, key, potentialTxnConflicts);
+            this(mutationId, Epoch.EMPTY, keyspaceName, key, potentialTxnConflicts);
         }
 
-        public PartitionUpdateCollector(MutationId mutationId, long shardEpoch, String keyspaceName, DecoratedKey key, PotentialTxnConflicts potentialTxnConflicts)
+        public PartitionUpdateCollector(MutationId mutationId, Epoch shardEpoch, String keyspaceName, DecoratedKey key, PotentialTxnConflicts potentialTxnConflicts)
         {
             this.mutationId = mutationId;
             this.shardEpoch = shardEpoch;

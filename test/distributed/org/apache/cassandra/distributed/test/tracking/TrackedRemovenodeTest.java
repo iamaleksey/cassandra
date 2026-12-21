@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.cassandra.distributed.test;
+package org.apache.cassandra.distributed.test.tracking;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -39,6 +39,7 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.replication.Shard;
 import org.apache.cassandra.replication.Version;
@@ -53,29 +54,28 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Host replacement of a (dead) node in a tracked keyspace (single-token, no vnodes), exercising the replace-side
- * shard sealing in {@link org.apache.cassandra.replication.SealingCoordinator}.
+ * Removenode of a (dead) node in a tracked keyspace (single-token, no vnodes), exercising the removenode-side shard
+ * sealing in {@link org.apache.cassandra.tcm.sequences.UnbootstrapAndLeave}.
  * <p>
- * A replacement reuses the dead node's token, so the ring layout is unchanged: only the replica membership of the
- * dead node's ranges shifts from the dead node to the (new-NodeId) replacement. The shards over those ranges that
- * still list the dead node as a participant are obsoleted by the replacement and must be sealed, mirroring the
- * join- and leave-side sealing covered by {@link TrackedBootstrapTest} and {@link TrackedUnbootstrapTest}.
+ * Removenode runs the same {@code PrepareLeave} -> {@code UnbootstrapAndLeave} sequence as decommission (separate
+ * committed epochs, a {@code ProgressBarrier} that excludes the dead node), but the leaving node is <em>dead</em>:
+ * it can't stream its data or take part in sealing. The surviving replicas stream among themselves to restore the
+ * replica count, and the live coordinator that drives the removal seals the obsoleted shards remotely with the dead
+ * node side-stepped (mirroring host replacement's treatment of the replaced node).
  * <p>
- * Only same-cluster, different-address replacement is supported (same-address replacement is rejected at startup
- * when mutation tracking is enabled).
+ * This is the happy-path-minus-one: the removed node is down, but every surviving participant is assumed up.
  * <p>
  * Uses evenly-distributed tokens across the full Murmur3 ring (single-token, no vnodes; node N -> the N-th token in
- * increasing order) so each node owns a real, balanced fraction of the token space. The replaced node
- * (REPLACE_TARGET) is interior, so the obsoleted shards stay away from the MIN wraparound.
+ * increasing order) so each node owns a real, balanced fraction of the token space.
  */
-public class TrackedReplaceTest extends TestBaseImpl
+public class TrackedRemovenodeTest extends TestBaseImpl
 {
-    private static final String KEYSPACE = "tracked_replacement_ks";
+    private static final String KEYSPACE = "tracked_removenode_ks";
     private static final String TABLE    = "tbl";
 
-    private static final int NODES           = 7;
-    private static final int RF              = 3;
-    private static final int REPLACE_TARGET  = 4; // a node in the middle of the ring
+    private static final int NODES         = 5;
+    private static final int RF            = 3;
+    private static final int REMOVE_TARGET = 3; // interior node; the background writer uses nodes 1 and 2 as coordinators
 
     @BeforeClass
     public static void setupClusterSafeVersion()
@@ -90,13 +90,11 @@ public class TrackedReplaceTest extends TestBaseImpl
     }
 
     @Test
-    public void replacementSealsObsoletedShards() throws Throwable
+    public void removeNodeSealsObsoletedShards() throws Throwable
     {
-        // Evenly-distributed Murmur3 tokens across the ring. The replaced node is interior, so its obsoleted
-        // shards stay away from the MIN wraparound. The replacement is added as node NODES+1 and must reuse the
-        // replaced node's token.
-        TokenSupplier even = TokenSupplier.evenlyDistributedTokens(NODES, 1);
-        TokenSupplier tokenSupplier = node -> even.tokens(node == NODES + 1 ? REPLACE_TARGET : node);
+        // Evenly-distributed Murmur3 tokens across the ring; the removed node is interior so its ranges and the
+        // FINISH_LEAVE merge stay away from the MIN wraparound.
+        TokenSupplier tokenSupplier = TokenSupplier.evenlyDistributedTokens(NODES, 1);
 
         try (Cluster cluster = builder().withNodes(NODES)
                                         .withTokenSupplier(tokenSupplier)
@@ -112,7 +110,7 @@ public class TrackedReplaceTest extends TestBaseImpl
             for (int n = 1; n <= NODES; n++)
                 ClusterUtils.awaitRingHealthy(cluster.get(n));
 
-            // Baseline data written before the replacement begins.
+            // Baseline data written before the removal begins.
             int baseline = 1000;
             Map<Integer, Integer> expected = new ConcurrentHashMap<>();
             for (int i = 0; i < baseline; i++)
@@ -122,16 +120,18 @@ public class TrackedReplaceTest extends TestBaseImpl
                 expected.put(i, i);
             }
 
-            IInvokableInstance victim = cluster.get(REPLACE_TARGET);
-            Set<String> victimTokens = getNodeTokens(victim);
-            ClusterUtils.stopUnchecked(victim);
+            // Capture the victim's node id (as a UUID string, the form nodetool removenode expects) before it goes down.
+            IInvokableInstance victim = cluster.get(REMOVE_TARGET);
+            String victimNodeId = victim.callOnInstance(() -> ClusterMetadata.current().myNodeId().toUUID().toString());
 
-            // Keep client writes running in the background for the whole duration of the replacement (victim down ->
-            // streaming -> finished), through always-alive surviving coordinators (nodes 1 and 2; the victim is node
-            // REPLACE_TARGET). The replacement must obtain these writes -- already-acked ones by streaming from the
-            // survivors, in-flight ones via the over-replicated write set it joins while BOOT_REPLACING -- and the
-            // obsoleted shards must still reconcile and seal despite the dead participant. Only keys the coordinator
-            // acknowledged are recorded as expected, so the post-replacement read-back is exact.
+            // The removed node must be down: shut it down so gossip/the failure detector convicts it, otherwise
+            // removenode is rejected ("Use decommission command to remove it from the ring").
+            victim.shutdown().get();
+
+            // Keep client writes running in the background for the whole duration of the removal, through
+            // always-alive surviving coordinators (nodes 1 and 2; the victim is node REMOVE_TARGET). The obsoleted
+            // shards must still reconcile and seal despite the in-flight writes and the dead participant. Only acked
+            // keys are recorded, continuing past the baseline range so the read-back is exact.
             AtomicBoolean done = new AtomicBoolean(false);
             AtomicInteger nextKey = new AtomicInteger(baseline);
             AtomicReference<Throwable> bgError = new AtomicReference<>();
@@ -168,46 +168,90 @@ public class TrackedReplaceTest extends TestBaseImpl
             }, "background-writer");
             writer.start();
 
-            // Replace the dead node (different-address, token reused from the victim's config).
-            IInvokableInstance replacement = ClusterUtils.replaceHostAndStart(cluster, victim);
-            ClusterUtils.awaitRingJoin(cluster.get(1), replacement);
-            ClusterUtils.awaitRingJoin(replacement, cluster.get(1));
+            // Drive the removal from a surviving node (node 1). nodetool removenode blocks until the whole
+            // UnbootstrapAndLeave sequence -- including the FINISH_LEAVE shard sealing -- completes.
+            cluster.get(1).nodetoolResult("removenode", victimNodeId, "--force").asserts().success();
 
             // Stop background writes and surface any failure.
             done.set(true);
             writer.join();
             if (bgError.get() != null)
-                throw new AssertionError("Background writes failed during replacement", bgError.get());
-            assertTrue("expected concurrent writes to run during the replacement", nextKey.get() > baseline);
-
-            // The replacement reuses the dead node's tokens.
-            assertEquals("replacement should own the replaced node's tokens", victimTokens, getNodeTokens(replacement));
+                throw new AssertionError("Background writes failed during removenode", bgError.get());
+            assertTrue("expected concurrent writes to run during the removenode", nextKey.get() > baseline);
 
             assertNoUnsealedShardReferencesDepartedNode(cluster);
 
-            // All baseline + concurrent writes are preserved, read back at QUORUM through a surviving node and
-            // through the freshly started replacement node.
+            // All baseline + concurrent writes are preserved, read back at QUORUM through surviving nodes.
             assertAllRows(cluster.coordinator(1), expected);
-            assertAllRows(replacement.coordinator(), expected);
+            assertAllRows(cluster.coordinator(2), expected);
         }
     }
 
+    @Test
+    public void twoSequentialRemoveNodesLeaveNothingBehind() throws Throwable
+    {
+        // Evenly-distributed Murmur3 tokens across the ring; interior removed node, no MIN wraparound.
+        TokenSupplier tokenSupplier = TokenSupplier.evenlyDistributedTokens(NODES, 1);
+
+        try (Cluster cluster = builder().withNodes(NODES)
+                                        .withTokenSupplier(tokenSupplier)
+                                        .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(NODES, "dc0", "rack0"))
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                    .set("num_tokens", 1))
+                                        .start())
+        {
+            cluster.schemaChange(format("CREATE KEYSPACE %s WITH replication = {'class':'SimpleStrategy','replication_factor':%d} AND replication_type='tracked'",
+                                        KEYSPACE, RF));
+            cluster.schemaChange(format("CREATE TABLE %s.%s (pk int PRIMARY KEY, v int)", KEYSPACE, TABLE));
+
+            for (int n = 1; n <= NODES; n++)
+                ClusterUtils.awaitRingHealthy(cluster.get(n));
+
+            Map<Integer, Integer> expected = new HashMap<>();
+            for (int i = 0; i < 1000; i++)
+            {
+                cluster.coordinator(1).execute(format("INSERT INTO %s.%s (pk, v) VALUES (?, ?)", KEYSPACE, TABLE),
+                                               ConsistencyLevel.QUORUM, i, i);
+                expected.put(i, i);
+            }
+
+            // First removal: node 4 - merges two adjacent ranges.
+            removeDeadNode(cluster, 4);
+            assertNoUnsealedShardReferencesDepartedNode(cluster);
+
+            // Second removal: node 5 - a subsequent operation over ranges that the first removal already
+            // merged/sealed. Discovery must not be tripped up by the leftover shards from the first removal.
+            removeDeadNode(cluster, 5);
+            assertNoUnsealedShardReferencesDepartedNode(cluster);
+
+            assertAllRows(cluster.coordinator(1), expected);
+        }
+    }
+
+    /** Shut a node down and remove it from a surviving coordinator; blocks until the sequence (and sealing) completes. */
+    private static void removeDeadNode(Cluster cluster, int target) throws Exception
+    {
+        String nodeId = cluster.get(target).callOnInstance(() -> ClusterMetadata.current().myNodeId().toUUID().toString());
+        cluster.get(target).shutdown().get();
+        cluster.get(1).nodetoolResult("removenode", nodeId, "--force").asserts().success();
+    }
+
     /**
-     * Correctness invariant after replacement: no surviving node may keep an *unsealed* shard that still lists a
-     * departed (non-member) node as a participant. The replaced node is removed from the directory at FINISH_REPLACE,
-     * so its id is no longer a member; any pre-replace shard over its ranges is obsoleted and could never finish
-     * background reconciliation (it would wait forever on the departed participant), so the replace-side sealing must
-     * have reconciled and sealed all of them.
+     * Correctness invariant after removenode: no surviving node may keep an *unsealed* shard that still lists the
+     * removed (non-member) node as a participant. The removed node is dropped from the directory membership at
+     * FINISH_LEAVE, so any pre-removal shard over its ranges is obsoleted and could never finish background
+     * reconciliation (it would wait forever on the dead participant), so the removenode-side sealing must have
+     * reconciled and sealed all of them.
      */
     private static void assertNoUnsealedShardReferencesDepartedNode(Cluster cluster)
     {
         for (int n = 1; n <= NODES; n++)
         {
-            if (n == REPLACE_TARGET)
-                continue; // the dead node's slot; the replacement is a separate instance
+            if (cluster.get(n).isShutdown())
+                continue; // removed/dead node
             cluster.get(n).runOnInstance(() -> {
-                // Only JOINED nodes count as members. The replaced node may linger in the directory briefly;
-                // filter to JOINED so an unsealed shard still listing a departed node is actually flagged.
+                // Only JOINED nodes count as members. The removed node may linger in the directory briefly in
+                // state LEFT; filter to JOINED so an unsealed shard still listing the departed node is actually flagged.
                 ClusterMetadata cm = ClusterMetadata.current();
                 Set<Integer> members = new HashSet<>();
                 for (NodeId id : cm.directory.peerIds())
@@ -224,16 +268,6 @@ public class TrackedReplaceTest extends TestBaseImpl
                 }
             });
         }
-    }
-
-    private static Set<String> getNodeTokens(IInvokableInstance node)
-    {
-        return node.callOnInstance(() -> {
-            ClusterMetadata metadata = ClusterMetadata.current();
-            Set<String> tokens = new HashSet<>();
-            metadata.tokenMap.tokens(metadata.myNodeId()).forEach(t -> tokens.add(t.toString()));
-            return tokens;
-        });
     }
 
     private static void assertAllRows(ICoordinator coordinator, Map<Integer, Integer> expected)

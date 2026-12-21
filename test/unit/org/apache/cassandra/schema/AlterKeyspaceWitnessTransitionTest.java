@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-package org.apache.cassandra.tcm.transformations;
+package org.apache.cassandra.schema;
 
 import java.net.UnknownHostException;
 import java.util.ArrayList;
@@ -39,8 +39,6 @@ import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.replication.MutationJournal;
-import org.apache.cassandra.schema.KeyspaceMetadata;
-import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.Location;
 

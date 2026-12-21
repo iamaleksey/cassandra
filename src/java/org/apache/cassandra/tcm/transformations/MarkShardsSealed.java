@@ -121,7 +121,7 @@ public class MarkShardsSealed implements Transformation
                 {
                     Token.metadataSerializer.serialize(key.range.left, out, version);
                     Token.metadataSerializer.serialize(key.range.right, out, version);
-                    out.writeVInt(key.sinceEpoch);
+                    out.writeUnsignedVInt(key.sinceEpoch);
                 }
             }
         }
@@ -141,7 +141,7 @@ public class MarkShardsSealed implements Transformation
                 {
                     Range<Token> range = new Range<>(Token.metadataSerializer.deserialize(in, partitioner, version),
                                                      Token.metadataSerializer.deserialize(in, partitioner, version));
-                    keys.add(new ShardKey(range, in.readVInt()));
+                    keys.add(new ShardKey(range, in.readUnsignedVInt()));
                 }
                 shards.put(keyspace, keys.build());
             }
@@ -161,7 +161,7 @@ public class MarkShardsSealed implements Transformation
                 {
                     size += Token.metadataSerializer.serializedSize(key.range.left, version);
                     size += Token.metadataSerializer.serializedSize(key.range.right, version);
-                    size += TypeSizes.sizeofVInt(key.sinceEpoch);
+                    size += TypeSizes.sizeofUnsignedVInt(key.sinceEpoch);
                 }
             }
             return size;

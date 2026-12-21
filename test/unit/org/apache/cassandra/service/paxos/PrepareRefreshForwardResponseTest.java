@@ -25,12 +25,12 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.replication.CoordinatorLogId;
 import org.apache.cassandra.replication.MutationId;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.NullableSerializer;
 
 import static org.apache.cassandra.net.MessagingService.current_version;
@@ -41,7 +41,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class PrepareRefreshForwardResponseTest
 {
     private static final MutationId ID = new MutationId(CoordinatorLogId.asLong(7, 3), MutationId.sequenceId(11, 13));
-    private static final long SHARD_EPOCH = 300L;
+    private static final Epoch SHARD_EPOCH = Epoch.create(300L);
 
     private static Ballot ballot;
 
@@ -75,14 +75,14 @@ public class PrepareRefreshForwardResponseTest
     @Test
     public void withoutShardEpochRoundTrips() throws IOException
     {
-        PrepareRefreshForwardResponse decoded = deserialize(serialize(new PrepareRefreshForwardResponse(ID, Mutation.NO_SHARD_EPOCH, 2, ballot)));
+        PrepareRefreshForwardResponse decoded = deserialize(serialize(new PrepareRefreshForwardResponse(ID, Epoch.EMPTY, 2, ballot)));
         assertThat(decoded.mutationId).isEqualTo(ID);
-        assertThat(decoded.shardEpoch).isEqualTo(Mutation.NO_SHARD_EPOCH);
+        assertThat(decoded.shardEpoch).isEqualTo(Epoch.EMPTY);
         assertThat(decoded.targetIndex).isEqualTo(2);
         assertThat(decoded.supersededBy).isEqualTo(ballot);
 
-        decoded = deserialize(serialize(new PrepareRefreshForwardResponse(ID, Mutation.NO_SHARD_EPOCH)));
-        assertThat(decoded.shardEpoch).isEqualTo(Mutation.NO_SHARD_EPOCH);
+        decoded = deserialize(serialize(new PrepareRefreshForwardResponse(ID, Epoch.EMPTY)));
+        assertThat(decoded.shardEpoch).isEqualTo(Epoch.EMPTY);
         assertThat(decoded.targetIndex).isNull();
         assertThat(decoded.supersededBy).isNull();
     }
@@ -90,19 +90,19 @@ public class PrepareRefreshForwardResponseTest
     @Test
     public void withoutShardEpochMatchesPreV2Format() throws IOException
     {
-        assertThat(serialize(new PrepareRefreshForwardResponse(ID, Mutation.NO_SHARD_EPOCH, 2, ballot)))
+        assertThat(serialize(new PrepareRefreshForwardResponse(ID, Epoch.EMPTY, 2, ballot)))
             .isEqualTo(preV2Serialize(ID, 2, ballot));
-        assertThat(serialize(new PrepareRefreshForwardResponse(ID, Mutation.NO_SHARD_EPOCH, 0, null)))
+        assertThat(serialize(new PrepareRefreshForwardResponse(ID, Epoch.EMPTY, 0, null)))
             .isEqualTo(preV2Serialize(ID, 0, null));
-        assertThat(serialize(new PrepareRefreshForwardResponse(ID, Mutation.NO_SHARD_EPOCH)))
+        assertThat(serialize(new PrepareRefreshForwardResponse(ID, Epoch.EMPTY)))
             .isEqualTo(preV2Serialize(ID, null, null));
     }
 
     private static PrepareRefreshForwardResponse withoutShardEpoch(PrepareRefreshForwardResponse response)
     {
         return response.targetIndex == null
-             ? new PrepareRefreshForwardResponse(response.mutationId, Mutation.NO_SHARD_EPOCH)
-             : new PrepareRefreshForwardResponse(response.mutationId, Mutation.NO_SHARD_EPOCH, response.targetIndex, response.supersededBy);
+             ? new PrepareRefreshForwardResponse(response.mutationId, Epoch.EMPTY)
+             : new PrepareRefreshForwardResponse(response.mutationId, Epoch.EMPTY, response.targetIndex, response.supersededBy);
     }
 
     private static int flags(ByteBuffer bytes)

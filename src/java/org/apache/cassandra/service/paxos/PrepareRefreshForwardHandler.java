@@ -41,6 +41,7 @@ import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.service.paxos.Commit.Committed;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -84,7 +85,7 @@ public class PrepareRefreshForwardHandler implements IVerbHandler<PrepareRefresh
 
             MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(ksName, token);
             MutationId mutationId = idAndEpoch.id;
-            long shardEpoch = idAndEpoch.epoch;
+            Epoch shardEpoch = idAndEpoch.epoch;
 
             Mutation mutationWithId = request.commit.makeMutation(mutationId, shardEpoch);
             Committed commitWithId = new Commit.Committed(request.commit.ballot, mutationWithId);
@@ -158,7 +159,7 @@ public class PrepareRefreshForwardHandler implements IVerbHandler<PrepareRefresh
         }
     }
 
-    private void respond(Message<?> request, MutationId mutationId, long shardEpoch, int targetIndex,
+    private void respond(Message<?> request, MutationId mutationId, Epoch shardEpoch, int targetIndex,
                          @Nullable Ballot supersededBy, int[] remaining)
     {
         PrepareRefreshForwardResponse payload = new PrepareRefreshForwardResponse(mutationId, shardEpoch, targetIndex, supersededBy);

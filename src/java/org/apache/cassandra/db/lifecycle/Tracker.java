@@ -293,16 +293,6 @@ public class Tracker
         addSSTablesInternal(sstables, false, true, true);
     }
 
-    /**
-     * addSStables variant for topology-change-caused streaming.
-     * Doesn't validate tracked/untracked or absence of logOffsets data.
-     * TODO (expected): validate that all offsets belong to known shards
-     */
-    public void addSSTablesForTopologyChange(Collection<SSTableReader> sstables)
-    {
-        addSSTablesInternal(sstables, false, true, true);
-    }
-
     private void addSSTablesInternal(Collection<SSTableReader> sstables,
                                      boolean isInitialSSTables,
                                      boolean maybeIncrementallyBackup,

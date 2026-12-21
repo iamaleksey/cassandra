@@ -43,6 +43,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.junit.Assert.assertEquals;
@@ -88,7 +89,7 @@ public class UnreconciledMutationsTest
         Mutation mutation = new RowUpdateBuilder(metadata, 0, partitionKey)
                            .add("v", value)
                            .build()
-                           .withMutationIdAndShardEpoch(mutationId, Mutation.NO_SHARD_EPOCH);
+                           .withMutationIdAndShardEpoch(mutationId, Epoch.EMPTY);
         return mutation;
     }
 
@@ -488,14 +489,14 @@ public class UnreconciledMutationsTest
         Mutation mutation1 = new RowUpdateBuilder(dropTableMetadata, 0, 1)
                              .add("v", 1)
                              .build()
-                             .withMutationIdAndShardEpoch(id1, Mutation.NO_SHARD_EPOCH);
+                             .withMutationIdAndShardEpoch(id1, Epoch.EMPTY);
 
         TableMetadata tableMetadata = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
         MutationId id2 = new MutationId(logId.asLong(), MutationId.sequenceId(2, 0));
         Mutation mutation2 = new RowUpdateBuilder(tableMetadata, 0, 2)
                              .add("v", 2)
                              .build()
-                             .withMutationIdAndShardEpoch(id2, Mutation.NO_SHARD_EPOCH);
+                             .withMutationIdAndShardEpoch(id2, Epoch.EMPTY);
 
         MutationJournal.instance().write(mutation1.id(), mutation1);
         MutationJournal.instance().write(mutation2.id(), mutation2);
@@ -530,7 +531,7 @@ public class UnreconciledMutationsTest
         Mutation mutation1 = new RowUpdateBuilder(dropTableMetadata, 0, 1)
                              .add("v", 1)
                              .build()
-                             .withMutationIdAndShardEpoch(id1, Mutation.NO_SHARD_EPOCH);
+                             .withMutationIdAndShardEpoch(id1, Epoch.EMPTY);
 
         MutationJournal.instance().write(mutation1.id(), mutation1);
         MutationJournal.instance().closeCurrentSegmentForTestingIfNonEmpty();

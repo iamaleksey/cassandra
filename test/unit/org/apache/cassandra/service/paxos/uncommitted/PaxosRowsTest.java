@@ -191,19 +191,19 @@ public class PaxosRowsTest
         Ballot[] ballots = createBallots(3);
         MutationId id = new MutationId(CoordinatorLogId.asLong(1, 2), MutationId.sequenceId(3, 4));
 
-        SystemKeyspace.savePaxosCommit(trackedCommitFor(table, ballots[0], key, id, 7L));
+        SystemKeyspace.savePaxosCommit(trackedCommitFor(table, ballots[0], key, id, Epoch.create(7L)));
         Commit.Committed committed = SystemKeyspace.loadPaxosState(key, table, FBUtilities.nowInSeconds()).committed;
         Assert.assertEquals(ballots[0], committed.ballot);
         Assert.assertEquals(id, committed.mutation.id());
-        Assert.assertEquals(7L, committed.mutation.shardEpoch());
+        Assert.assertEquals(Epoch.create(7L), committed.mutation.shardEpoch());
 
-        SystemKeyspace.savePaxosCommit(trackedCommitFor(table, ballots[1], key, id, Mutation.NO_SHARD_EPOCH));
+        SystemKeyspace.savePaxosCommit(trackedCommitFor(table, ballots[1], key, id, Epoch.EMPTY));
         committed = SystemKeyspace.loadPaxosState(key, table, FBUtilities.nowInSeconds()).committed;
         Assert.assertEquals(ballots[1], committed.ballot);
         Assert.assertEquals(id, committed.mutation.id());
         Assert.assertFalse(committed.mutation.hasShardEpoch());
 
-        SystemKeyspace.savePaxosCommit(trackedCommitFor(table, ballots[2], key, id, 9L));
+        SystemKeyspace.savePaxosCommit(trackedCommitFor(table, ballots[2], key, id, Epoch.create(9L)));
         Ballot last = createBallots(1)[0];
         SystemKeyspace.savePaxosCommit(Commit.create(last, nonEmptyUpdate(last, table, key)));
         committed = SystemKeyspace.loadPaxosState(key, table, FBUtilities.nowInSeconds()).committed;
@@ -211,7 +211,7 @@ public class PaxosRowsTest
         Assert.assertFalse(committed.mutation.hasShardEpoch());
     }
 
-    static Commit trackedCommitFor(TableMetadata table, Ballot ballot, DecoratedKey key, MutationId id, long shardEpoch)
+    static Commit trackedCommitFor(TableMetadata table, Ballot ballot, DecoratedKey key, MutationId id, Epoch shardEpoch)
     {
         return Commit.create(ballot, new Mutation(id, shardEpoch, nonEmptyUpdate(ballot, table, key), PotentialTxnConflicts.ALLOW));
     }

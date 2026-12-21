@@ -40,6 +40,7 @@ import org.apache.cassandra.replication.Version;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_60;
@@ -55,7 +56,7 @@ public class MutationShardEpochSerializationTest
     private static final String KEY = "key1";
 
     private static final MutationId ID = new MutationId(CoordinatorLogId.asLong(7, 3), MutationId.sequenceId(11, 13));
-    private static final long SHARD_EPOCH = 300L;
+    private static final Epoch SHARD_EPOCH = Epoch.create(300L);
 
     private Version originalClusterSafeVersion;
 
@@ -98,7 +99,7 @@ public class MutationShardEpochSerializationTest
             assertThat(decoded.getTableIds()).containsExactlyInAnyOrderElementsOf(withEpoch.getTableIds());
             assertThat(serialize(decoded, VERSION_61)).isEqualTo(bytes);
 
-            ByteBuffer withoutEpoch = serialize(mutation.withMutationIdAndShardEpoch(ID, Mutation.NO_SHARD_EPOCH), VERSION_61);
+            ByteBuffer withoutEpoch = serialize(mutation.withMutationIdAndShardEpoch(ID, Epoch.EMPTY), VERSION_61);
             assertThat(bytes.remaining()).isGreaterThan(withoutEpoch.remaining());
             assertThat(withoutEpoch.get(0) & Mutation.HAS_SHARD_EPOCH).isZero();
             assertThat(deserialize(withoutEpoch, VERSION_61).hasShardEpoch()).isFalse();
@@ -109,8 +110,8 @@ public class MutationShardEpochSerializationTest
     public void serializationIsIndependentOfClusterSafeVersion() throws IOException
     {
         Mutation base = singleTable();
-        Mutation[] mutations = { base.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH),
-                                 base.withMutationIdAndShardEpoch(ID, Mutation.NO_SHARD_EPOCH),
+        Mutation[] mutations = { base.withMutationIdAndShardEpoch(MutationId.none(), Epoch.EMPTY),
+                                 base.withMutationIdAndShardEpoch(ID, Epoch.EMPTY),
                                  base.withMutationIdAndShardEpoch(ID, SHARD_EPOCH) };
 
         Version.setClusterSafeVersion(Version.V1);
@@ -133,7 +134,7 @@ public class MutationShardEpochSerializationTest
         ByteBuffer bytes = serialize(withEpoch, VERSION_60);
         assertThat((long) bytes.remaining()).isEqualTo(Mutation.serializer.serializedSize(withEpoch, VERSION_60));
         assertThat(bytes.get(0) & (Mutation.HAS_MUTATION_ID | Mutation.HAS_SHARD_EPOCH)).isZero();
-        assertThat(serialize(base.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH), VERSION_60)).isEqualTo(bytes);
+        assertThat(serialize(base.withMutationIdAndShardEpoch(MutationId.none(), Epoch.EMPTY), VERSION_60)).isEqualTo(bytes);
 
         Mutation decoded = deserialize(bytes, VERSION_60);
         assertThat(decoded.id().isNone()).isTrue();
@@ -216,13 +217,13 @@ public class MutationShardEpochSerializationTest
 
         assertThatThrownBy(() -> mutation.withMutationIdAndShardEpoch(MutationId.none(), SHARD_EPOCH))
             .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> mutation.withMutationIdAndShardEpoch(ID, -1))
+        assertThatThrownBy(() -> mutation.withMutationIdAndShardEpoch(ID, Epoch.create(-1)))
             .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new Mutation(MutationId.none(), SHARD_EPOCH, mutation.getOnlyUpdate(), disallow))
             .isInstanceOf(IllegalArgumentException.class);
 
-        assertThat(mutation.withMutationIdAndShardEpoch(MutationId.none(), Mutation.NO_SHARD_EPOCH).hasShardEpoch()).isFalse();
-        assertThat(mutation.withMutationIdAndShardEpoch(ID, Mutation.NO_SHARD_EPOCH).hasShardEpoch()).isFalse();
+        assertThat(mutation.withMutationIdAndShardEpoch(MutationId.none(), Epoch.EMPTY).hasShardEpoch()).isFalse();
+        assertThat(mutation.withMutationIdAndShardEpoch(ID, Epoch.EMPTY).hasShardEpoch()).isFalse();
     }
 
     private static Mutation singleTable()

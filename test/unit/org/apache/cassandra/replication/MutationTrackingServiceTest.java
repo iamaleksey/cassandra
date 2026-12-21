@@ -417,12 +417,12 @@ public class MutationTrackingServiceTest
             Version.setClusterSafeVersion(Version.V1);
             MutationIdAndShardEpoch onV1 = service.nextMutationId(ks, tk("c"));
             service.completeLocalWrite(onV1.id);
-            assertEquals(Mutation.NO_SHARD_EPOCH, onV1.epoch);
+            assertEquals(Epoch.EMPTY, onV1.epoch);
 
             Version.setClusterSafeVersion(Version.V2);
             MutationIdAndShardEpoch onV2 = service.nextMutationId(ks, tk("c"));
             service.completeLocalWrite(onV2.id);
-            assertEquals(e1, onV2.epoch);
+            assertEquals(Epoch.create(e1), onV2.epoch);
         }
         finally
         {
@@ -450,7 +450,7 @@ public class MutationTrackingServiceTest
         Shard newerShard = shard(service, TEST_KEYSPACE, newer);
 
         MutationId olderId = remoteMutationId(remoteId, 1);
-        Mutation toOlder = mutation("c").withMutationIdAndShardEpoch(olderId, e1);
+        Mutation toOlder = mutation("c").withMutationIdAndShardEpoch(olderId, Epoch.create(e1));
         MutationTrackingService.TrackedWrite write = service.prepareWrite(toOlder);
         assertTrue(write.start());
         write.finish();
@@ -459,14 +459,14 @@ public class MutationTrackingServiceTest
         assertFalse(logIds(newerShard).contains(olderId.asLogId()));
 
         MutationId newerId = remoteMutationId(remoteId, 2);
-        Mutation toNewer = mutation("c").withMutationIdAndShardEpoch(newerId, e2);
+        Mutation toNewer = mutation("c").withMutationIdAndShardEpoch(newerId, Epoch.create(e2));
         write = service.prepareWrite(toNewer);
         assertTrue(write.start());
         write.finish();
         assertSame(newerShard, service.getShard(newerId.asLogId()));
 
         MutationId knownLog = new MutationId(olderId.logId(), MutationId.sequenceId(2, 0));
-        write = service.prepareWrite(mutation("c").withMutationIdAndShardEpoch(knownLog, Mutation.NO_SHARD_EPOCH));
+        write = service.prepareWrite(mutation("c").withMutationIdAndShardEpoch(knownLog, Epoch.EMPTY));
         assertTrue(write.start());
         write.finish();
         assertSame(olderShard, service.getShard(knownLog.asLogId()));
@@ -487,13 +487,13 @@ public class MutationTrackingServiceTest
         Shard shard = shard(service, TEST_KEYSPACE, key);
         Set<CoordinatorLogId> logsBefore = logIds(shard);
 
-        Mutation withoutEpoch = mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 1), Mutation.NO_SHARD_EPOCH);
+        Mutation withoutEpoch = mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 1), Epoch.EMPTY);
         assertThatThrownBy(() -> service.prepareWrite(withoutEpoch)).isInstanceOf(UnknownShardException.class);
 
-        Mutation unknownEpoch = mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 2), e1 + 1);
+        Mutation unknownEpoch = mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 2), Epoch.create(e1 + 1));
         assertThatThrownBy(() -> service.prepareWrite(unknownEpoch)).isInstanceOf(UnknownShardException.class);
 
-        Mutation outsideRange = mutation("p").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 3), e1);
+        Mutation outsideRange = mutation("p").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 3), Epoch.create(e1));
         assertThatThrownBy(() -> service.prepareWrite(outsideRange)).isInstanceOf(UnknownShardException.class);
 
         assertEquals(logsBefore, logIds(shard));
@@ -513,11 +513,11 @@ public class MutationTrackingServiceTest
         MutationTrackingService.TestAccess.onNewClusterMetadata(service, withShards(base, TEST_KEYSPACE, Map.of(key, new ShardValue(participants))));
         Shard shard = shard(service, TEST_KEYSPACE, key);
 
-        assertNull(service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 1), Mutation.NO_SHARD_EPOCH)));
-        assertNull(service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 2), e1 + 1)));
+        assertNull(service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 1), Epoch.EMPTY)));
+        assertNull(service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 2), Epoch.create(e1 + 1))));
 
         MutationId id = remoteMutationId(remoteId, 3);
-        MutationTrackingService.TrackedWrite write = service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(id, e1));
+        MutationTrackingService.TrackedWrite write = service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(id, Epoch.create(e1)));
         assertNotNull(write);
         assertTrue(write.start());
         write.finish();
@@ -540,7 +540,7 @@ public class MutationTrackingServiceTest
         Shard shard = shard(service, TEST_KEYSPACE, key);
 
         MutationId id = remoteMutationId(remoteId, 1);
-        MutationTrackingService.TrackedWrite write = service.prepareWrite(mutation("c").withMutationIdAndShardEpoch(id, e1));
+        MutationTrackingService.TrackedWrite write = service.prepareWrite(mutation("c").withMutationIdAndShardEpoch(id, Epoch.create(e1)));
         assertSame(shard, service.getShard(id.asLogId()));
 
         MutationTrackingShards dropped = new MutationTrackingShards(m1.mutationTrackingShards.lastModified, ImmutableMap.of());
