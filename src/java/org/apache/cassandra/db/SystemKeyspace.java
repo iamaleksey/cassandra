@@ -263,6 +263,8 @@ public final class SystemKeyspace
                 + "in_progress_read_ballot timeuuid,"
                 + "most_recent_commit blob,"
                 + "most_recent_commit_at timeuuid,"
+                // TODO (expected): after trunk rebase, adjust for CASSANDRA-21893
+                //  and fold mutation_id and shard_epoch into the commit blob
                 + "most_recent_commit_mutation_id blob,"
                 + "most_recent_commit_shard_epoch bigint,"
                 + "most_recent_commit_version int,"

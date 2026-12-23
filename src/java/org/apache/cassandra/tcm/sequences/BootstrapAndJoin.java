@@ -235,15 +235,24 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
             case MID_JOIN:
                 try
                 {
+                    // seal the shards obsoleted by START_JOIN
+                    if (MutationTrackingService.isEnabled())
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification);
+                }
+                catch (Throwable e)
+                {
+                    JVMStabilityInspector.inspectThrowable(e);
+                    logger.warn("Exception sealing obsoleted MT shards during midJoin", e);
+                    return continuable();
+                }
+
+                try
+                {
                     Collection<Token> bootstrapTokens = SystemKeyspace.getSavedTokens();
                     ClusterMetadata metadata = ClusterMetadata.current();
                     Pair<MovementMap, MovementMap> movements = getMovementMaps(metadata);
                     MovementMap movementMap = movements.left;
                     MovementMap strictMovementMap = movements.right;
-
-                    // seal the shards obsoleted by START_JOIN
-                    if (MutationTrackingService.isEnabled())
-                        SealingCoordinator.seal(metadata, latestModification);
 
                     if (streamData)
                     {

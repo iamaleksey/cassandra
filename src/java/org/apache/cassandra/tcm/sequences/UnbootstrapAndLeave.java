@@ -209,7 +209,16 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
                         NodeId leavingOrDeparted = streams.kind() == LeaveStreams.Kind.UNBOOTSTRAP ? null : startLeave.nodeId();
                         SealingCoordinator.seal(ClusterMetadata.current(), latestModification, leavingOrDeparted);
                     }
+                }
+                catch (Throwable t)
+                {
+                    JVMStabilityInspector.inspectThrowable(t);
+                    logger.warn("Exception sealing obsoleted MT shards during midLeave", t);
+                    return continuable();
+                }
 
+                try
+                {
                     streams.execute(startLeave.nodeId(),
                                     startLeave.delta(),
                                     midLeave.delta(),

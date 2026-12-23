@@ -34,6 +34,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
 import org.apache.cassandra.replication.ShardState;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
@@ -64,17 +65,30 @@ public class MarkShardsSealed implements Transformation
     @Override
     public Result execute(ClusterMetadata prev)
     {
+        LockedRanges.AffectedRangesBuilder affectedRanges = null;
         for (Map.Entry<String, ImmutableSet<ShardKey>> entry : shards.entrySet())
         {
-            ImmutableMap<ShardKey, ShardValue> current = prev.mutationTrackingShards.keyspaces.get(entry.getKey());
+            String keyspace = entry.getKey();
+            ImmutableMap<ShardKey, ShardValue> current = prev.mutationTrackingShards.keyspaces.get(keyspace);
             if (current == null)
                 continue;
+            KeyspaceMetadata ksm = prev.schema.getKeyspaceMetadata(keyspace);
 
             for (ShardKey key : entry.getValue())
             {
                 ShardValue value = current.get(key);
-                if (value != null && value.state == ShardState.ACTIVE)
-                    return new Rejected(INVALID, String.format("Can not mark shard %s of keyspace %s SEALED as it is still ACTIVE", key, entry.getKey()));
+                if (value == null)
+                    continue;
+
+                if (value.state == ShardState.ACTIVE)
+                    return new Rejected(INVALID, String.format("Can not mark shard %s of keyspace %s SEALED as it is still ACTIVE", key, keyspace));
+
+                if (value.state == ShardState.SEALING)
+                {
+                    if (affectedRanges == null)
+                        affectedRanges = LockedRanges.AffectedRanges.builder();
+                    affectedRanges.add(ksm.params.replication, key.range);
+                }
             }
         }
 
@@ -82,7 +96,7 @@ public class MarkShardsSealed implements Transformation
             prev.transformer()
                 .with(prev.mutationTrackingShards.withSealed(shards, prev.nextEpoch()));
 
-        return Transformation.success(next, LockedRanges.AffectedRanges.EMPTY);
+        return Transformation.success(next, affectedRanges == null ? LockedRanges.AffectedRanges.EMPTY : affectedRanges.build());
     }
 
     @Override

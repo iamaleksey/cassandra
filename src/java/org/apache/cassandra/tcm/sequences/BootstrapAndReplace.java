@@ -227,11 +227,20 @@ public class BootstrapAndReplace extends MultiStepOperation<Epoch>
             case MID_REPLACE:
                 try
                 {
-                    ClusterMetadata metadata = ClusterMetadata.current();
-
                     // seal the shards obsoleted by START_REPLACE; replaced node cannot participate in the sealing
                     if (MutationTrackingService.isEnabled())
-                        SealingCoordinator.seal(metadata, latestModification, startReplace.replaced());
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification, startReplace.replaced());
+                }
+                catch (Throwable e)
+                {
+                    JVMStabilityInspector.inspectThrowable(e);
+                    logger.warn("Exception sealing obsoleted MT shards during midReplace", e);
+                    return continuable();
+                }
+
+                try
+                {
+                    ClusterMetadata metadata = ClusterMetadata.current();
 
                     if (streamData)
                     {

@@ -249,11 +249,20 @@ public class Move extends MultiStepOperation<Epoch>
             case MID_MOVE:
                 try
                 {
-                    ClusterMetadata metadata = ClusterMetadata.current();
-
                     // seal the shards obsoleted by START_MOVE at MID_MOVE
                     if (MutationTrackingService.isEnabled())
-                        SealingCoordinator.seal(metadata, latestModification);
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification);
+                }
+                catch (Throwable t)
+                {
+                    JVMStabilityInspector.inspectThrowable(t);
+                    logger.warn("Exception sealing obsoleted MT shards during midMove", t);
+                    return continuable();
+                }
+
+                try
+                {
+                    ClusterMetadata metadata = ClusterMetadata.current();
 
                     logger.info("fetching new ranges and streaming old ranges");
                     StreamPlan streamPlan = new StreamPlan(StreamOperation.RELOCATION);
