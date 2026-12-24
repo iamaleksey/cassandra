@@ -32,7 +32,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
 
-import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
@@ -49,27 +48,18 @@ import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.io.UnversionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.locator.EndpointsByReplica;
-import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.RangesAtEndpoint;
-import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
-import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
-import org.apache.cassandra.tcm.ownership.DataPlacement;
-import org.apache.cassandra.tcm.ownership.MovementMap;
-import org.apache.cassandra.tcm.ownership.PlacementDeltas;
-import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
-import org.apache.cassandra.tcm.sequences.LeaveStreams;
-import org.apache.cassandra.utils.CollectionSerializers;
+import org.apache.cassandra.tcm.transformations.MarkShardsSealed;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
@@ -79,15 +69,17 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
-/*
+/**
  * Sealing {@link Shard}s once a topology change obsoletes them.
  *
  * Happy Path Sequence:
- * 1. Bring every participant up to (at least) this seal's epoch and fence allocation, so that everyone
- *    stops writing to the old shards; then wait until all in-progress mutations have been done.
+ * 1. The transformation that supersedes the shards marks them SEALING in cluster metadata, which fences
+ *    id allocation on each participant once it has mirrored that epoch. Wait until every participant
+ *    has done so, so that everyone stops writing to the old shards; then wait until all in-progress
+ *    mutations have been done.
  * 2. Same for tracked transfers
  * 3. Wait until all participating replicas have reconciled the union of their witnessed ids
- * 4. Mark the shard as fully sealed
+ * 4. Mark the shard as fully sealed by committing MARK_SHARDS_SEALED (SEALING -> SEALED)
  * 5. Stop including the shard in mutation summaries for read requests.
  *
  * Unhappy Path Sequence (not yet implemented):
@@ -98,466 +90,350 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
  * 5. When a down node comes up, have it talk to other nodes and learn about sealing, and what mutations/logs
  *    they have exchanged. Diff with what we have - in system tables and in the journal (though system table
  *    plus local replay should give us an up-to-date metadata state for the shard)
+ *
+ * <h2>BOOTSTRAP</h2>
+ *
+ * BOOTSTRAP sequence illustrated. Stages in which write placements
+ * remain unchanged, and only read placements change, are skipped
+ * here as irrelevant to sharding / sealing.
+ * Every transformation that changes write placements atomically adds
+ * new ACTIVE shards (+) and marks the ACTIVE shards they supersede as
+ * SEALING. Before the sequence proceeds with its next step, the shards
+ * marked SEALING by the previous step get drained and reconciled, then
+ * transitioned to SEALED by a MARK_SHARDS_SEALED commit. Shards that
+ * transitioned to SEALING or SEALED at a given step are marked with >.
+ * Epochs below assume no unrelated commits are interleaved.
+ *
+ * There is a tracked keyspace with RF=3.
+ * A node n35 with token=35 is added in the middle of the ring.
+ *
+ * 1. Initial state at e0:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
+ *
+ * 2. PREPARE_JOIN at e1:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e1
+ *    + (30,35] | {n40,n50,n60}     | e1 | ACTIVE
+ *    + (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * 3. MARK_SHARDS_SEALED at e2, before committing START_JOIN:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+ *      (30,35] | {n40,n50,n60}     | e1 | ACTIVE
+ *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * 4. START_JOIN at e3:
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e3
+ *    + (10,20] | {n20,n30,n35,n40} | e3 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e3
+ *    + (20,30] | {n30,n35,n40,n50} | e3 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+ *    > (30,35] | {n40,n50,n60}     | e1 | SEALING@e3
+ *    + (30,35] | {n35,n40,n50,n60} | e3 | ACTIVE
+ *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * 5. MARK_SHARDS_SEALED at e4, before streaming [*]:
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
+ *      (10,20] | {n20,n30,n35,n40} | e3 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
+ *      (20,30] | {n30,n35,n40,n50} | e3 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+ *    > (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
+ *      (30,35] | {n35,n40,n50,n60} | e3 | ACTIVE
+ *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * 6. FINISH_JOIN at e6 (MID_JOIN at e5 is not shown since it only affects read placements):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
+ *    > (10,20] | {n20,n30,n35,n40} | e3 | SEALING@e6
+ *    + (10,20] | {n20,n30,n35}     | e6 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
+ *    > (20,30] | {n30,n35,n40,n50} | e3 | SEALING@e6
+ *    + (20,30] | {n30,n35,n40}     | e6 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+ *      (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
+ *    > (30,35] | {n35,n40,n50,n60} | e3 | SEALING@e6
+ *    + (30,35] | {n35,n40,n50}     | e6 | ACTIVE
+ *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * 7. MARK_SHARDS_SEALED at e7, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e8):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e4
+ *    > (10,20] | {n20,n30,n35,n40} | e3 | SEALED@e7
+ *      (10,20] | {n20,n30,n35}     | e6 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e4
+ *    > (20,30] | {n30,n35,n40,n50} | e3 | SEALED@e7
+ *      (20,30] | {n30,n35,n40}     | e6 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e2
+ *      (30,35] | {n40,n50,n60}     | e1 | SEALED@e4
+ *    > (30,35] | {n35,n40,n50,n60} | e3 | SEALED@e7
+ *      (30,35] | {n35,n40,n50}     | e6 | ACTIVE
+ *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
+ *
+ * [*] At this stage, after sealing the shards, we stream the sstables.
+ * All the offsets belonging to these sealed shards get stripped from
+ * stats component of streamed sstables. Otherwise, the new node
+ * won't be able to compact them or mark them as reconciled/repaired -
+ * it was never a participant of the sealed shards, so while they are
+ * present in cluster metadata, it holds no local state for them.
+ *
+ * <h2>REPLACE</h2>
+ *
+ * REPLACE sequence illustrated. Stages in which write placements
+ * remain unchanged, and only read placements change, are skipped
+ * here as irrelevant to sharding / sealing.
+ *
+ * There is a tracked keyspace with RF=3.
+ * Node n40 is dead, and is being replaced with $n40.
+ *
+ * Notation and sealing mechanics are the same as in the BOOTSTRAP
+ * diagram above; the dead node n40 does not participate in sealing.
+ *
+ * 1. Initial state at e0:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
+ *
+ * 2. START_REPLACE at e2 (PREPARE_REPLACE at e1 is not shown since it doesn't affect placements):
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e2
+ *    + (10,20] | {n20,n30,n40,$n40}| e2 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e2
+ *    + (20,30] | {n30,n40,$n40,n50}| e2 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e2
+ *    + (30,40] | {n40,$n40,n50,n60}| e2 | ACTIVE
+ *
+ * 3. MARK_SHARDS_SEALED at e3, before streaming [*]:
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *      (10,20] | {n20,n30,n40,$n40}| e2 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *      (20,30] | {n30,n40,$n40,n50}| e2 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *      (30,40] | {n40,$n40,n50,n60}| e2 | ACTIVE
+ *
+ * 4. FINISH_REPLACE at e5 (MID_REPLACE at e4 is not shown since it only affects read placements):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *    > (10,20] | {n20,n30,n40,$n40}| e2 | SEALING@e5
+ *    + (10,20] | {n20,n30,$n40}    | e5 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *    > (20,30] | {n30,n40,$n40,n50}| e2 | SEALING@e5
+ *    + (20,30] | {n30,$n40,n50}    | e5 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *    > (30,40] | {n40,$n40,n50,n60}| e2 | SEALING@e5
+ *    + (30,40] | {$n40,n50,n60}    | e5 | ACTIVE
+ *
+ * 5. MARK_SHARDS_SEALED at e6, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e7):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *    > (10,20] | {n20,n30,n40,$n40}| e2 | SEALED@e6
+ *      (10,20] | {n20,n30,$n40}    | e5 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *    > (20,30] | {n30,n40,$n40,n50}| e2 | SEALED@e6
+ *      (20,30] | {n30,$n40,n50}    | e5 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *    > (30,40] | {n40,$n40,n50,n60}| e2 | SEALED@e6
+ *      (30,40] | {$n40,n50,n60}    | e5 | ACTIVE
+ *
+ * [*] At this stage, after sealing the shards, we stream the sstables.
+ * Non-repaired (not fully reconciled) SSTables must be split into
+ * fully reconciled part and non-reconciled part. When streaming the
+ * former, we will strip all the log offsets from their metadata.
+ * Otherwise, the new node won't be able to compact them or mark them
+ * as reconciled/repaired - it was never a participant of the sealed
+ * shards, so while they are present in cluster metadata, it holds no
+ * local state for them.
+ * If we don't split them into two parts, then we risk being unable to
+ * rebuild and filter any of the streamed SSTables on the receiving node.
+ *
+ * <h2>UNBOOTSTRAP and REMOVENODE</h2>
+ *
+ * UNBOOTSTRAP and REMOVENODE sequences illustrated (same sequence as far as sharding is concerned).
+ * Stages in which write placements remain unchanged, and only read placements change, are skipped
+ * here as irrelevant to sharding / sealing.
+ *
+ * There is a tracked keyspace with RF=3.
+ * A node n40 with token=40 is removed in the middle of the ring.
+ *
+ * Notation and sealing mechanics are the same as in the BOOTSTRAP
+ * diagram above; with REMOVENODE, the departed node n40 does not
+ * participate in sealing.
+ *
+ * 1. Initial state at e0:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
+ *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
+ *
+ * 2. START_LEAVE at e2 (PREPARE_LEAVE at e1 is not shown since it doesn't affect placements):
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e2
+ *    + (10,20] | {n20,n30,n40,n50} | e2 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e2
+ *    + (20,30] | {n30,n40,n50,n60} | e2 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALING@e2
+ *    + (30,40] | {n40,n50,n60,n70} | e2 | ACTIVE
+ *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
+ *
+ * 3. MARK_SHARDS_SEALED at e3, before streaming [*]:
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *      (10,20] | {n20,n30,n40,n50} | e2 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *      (20,30] | {n30,n40,n50,n60} | e2 | ACTIVE
+ *    > (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *      (30,40] | {n40,n50,n60,n70} | e2 | ACTIVE
+ *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
+ *
+ * 4. FINISH_LEAVE at e5 (MID_LEAVE at e4 is not shown since it only affects read placements):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *    > (10,20] | {n20,n30,n40,n50} | e2 | SEALING@e5
+ *    + (10,20] | {n20,n30,n50}     | e5 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *    > (20,30] | {n30,n40,n50,n60} | e2 | SEALING@e5
+ *    + (20,30] | {n30,n50,n60}     | e5 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *    > (30,40] | {n40,n50,n60,n70} | e2 | SEALING@e5
+ *    > (40,50] | {n50,n60,n70}     | e0 | SEALING@e5
+ *    + (30,50] | {n50,n60,n70}     | e5 | ACTIVE
+ *
+ * 5. MARK_SHARDS_SEALED at e6, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e7):
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | SEALED@e3
+ *    > (10,20] | {n20,n30,n40,n50} | e2 | SEALED@e6
+ *      (10,20] | {n20,n30,n50}     | e5 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e3
+ *    > (20,30] | {n30,n40,n50,n60} | e2 | SEALED@e6
+ *      (20,30] | {n30,n50,n60}     | e5 | ACTIVE
+ *      (30,40] | {n40,n50,n60}     | e0 | SEALED@e3
+ *    > (30,40] | {n40,n50,n60,n70} | e2 | SEALED@e6
+ *    > (40,50] | {n50,n60,n70}     | e0 | SEALED@e6
+ *      (30,50] | {n50,n60,n70}     | e5 | ACTIVE
+ *
+ * [*] At this stage, after sealing the shards, we stream the sstables.
+ * Non-repaired (not fully reconciled) SSTables must be split into
+ * fully reconciled part and non-reconciled part. When streaming the
+ * former, we will strip all the log offsets from their metadata.
+ * Otherwise, the new node won't be able to compact them or mark them
+ * as reconciled/repaired - it was never a participant of the sealed
+ * shards, so while they are present in cluster metadata, it holds no
+ * local state for them.
+ * If we don't split them into two parts, then we risk being unable to
+ * rebuild and filter any of the streamed SSTables on the receiving node.
+ *
+ * <h2>MOVE</h2>
+ *
+ * MOVE sequence illustrated. Stages in which write placements
+ * remain unchanged, and only read placements change, are skipped
+ * here as irrelevant to sharding / sealing.
+ *
+ * There is a tracked keyspace with RF=3.
+ * Node n20 with token=20 is moved to token=25 (keeping its name).
+ *
+ * Notation and sealing mechanics are the same as in the BOOTSTRAP
+ * diagram above; all participants, including the moving node, take
+ * part in sealing.
+ *
+ * 1. Initial state at e0:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
+ *
+ * 2. PREPARE_MOVE at e1:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALING@e1
+ *    + (20,25] | {n30,n40,n50}     | e1 | ACTIVE
+ *    + (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * 3. MARK_SHARDS_SEALED at e2, before committing START_MOVE:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *    > (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+ *      (20,25] | {n30,n40,n50}     | e1 | ACTIVE
+ *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * 4. START_MOVE at e3:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+ *    > (20,25] | {n30,n40,n50}     | e1 | SEALING@e3
+ *    + (20,25] | {n20,n30,n40,n50} | e3 | ACTIVE
+ *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * 5. MARK_SHARDS_SEALED at e4, before streaming [*]:
+ *
+ *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+ *    > (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
+ *      (20,25] | {n20,n30,n40,n50} | e3 | ACTIVE
+ *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * 6. FINISH_MOVE at e6 (MID_MOVE at e5 is not shown since it only affects read placements):
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALING@e6
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+ *      (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
+ *    > (20,25] | {n20,n30,n40,n50} | e3 | SEALING@e6
+ *    + (10,25] | {n20,n30,n40}     | e6 | ACTIVE
+ *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * 7. MARK_SHARDS_SEALED at e7, before committing RETIRE_SINGLE_NODE_SEQUENCE (at e8):
+ *
+ *    > (10,20] | {n20,n30,n40}     | e0 | SEALED@e7
+ *      (20,30] | {n30,n40,n50}     | e0 | SEALED@e2
+ *      (20,25] | {n30,n40,n50}     | e1 | SEALED@e4
+ *    > (20,25] | {n20,n30,n40,n50} | e3 | SEALED@e7
+ *      (10,25] | {n20,n30,n40}     | e6 | ACTIVE
+ *      (25,30] | {n30,n40,n50}     | e1 | ACTIVE
+ *
+ * [*] At this stage, after sealing the shards, we stream the sstables.
+ * Unlike BOOTSTRAP, the receiving node isn't necessarily the moving one:
+ * when moving backwards, the moving node streams to the replicas gaining
+ * the ranges it is giving up.
+ * Non-repaired (not fully reconciled) SSTables must be split into
+ * fully reconciled part and non-reconciled part. When streaming the
+ * former, we will strip all the log offsets from their metadata.
+ * Otherwise, the receiving node won't be able to compact them or mark
+ * them as reconciled/repaired - it was never a participant of the sealed
+ * shards, so while they are present in cluster metadata, it holds no
+ * local state for them.
+ * If we don't split them into two parts, then we risk being unable to
+ * rebuild and filter any of the streamed SSTables on the receiving node.
  */
 public final class SealingCoordinator
 {
     private static final Logger logger = LoggerFactory.getLogger(SealingCoordinator.class);
 
-    private static final int MAX_RETRIES = CassandraRelevantProperties.SHARD_SEALING_RETRIES.getInt();
-    private static final long INITIAL_BACKOFF_MS = 200;
-    private static final long MAX_BACKOFF_MS = 2000;
-
-    private static long sleepWithBackoff(long currentBackoffMs)
-    {
-        if (currentBackoffMs > 0)
-        {
-            try
-            {
-                Thread.sleep(currentBackoffMs);
-            }
-            catch (InterruptedException e)
-            {
-                throw new UncheckedInterruptedException(e);
-            }
-        }
-        return Math.min(MAX_BACKOFF_MS, (long) (currentBackoffMs * 1.5));
-    }
     /*
-     * BOOTSTRAP sequence illustrated. Stages in which write placements
-     * remain unchanged, and only read placements change, are skipped
-     * here as irrelevant to sharding / sealing.
-     *
-     * There is a tracked keyspace with RF=3.
-     * A node n35 with token=35 is added in the middle of the ring.
-     *
-     * 1. Initial state at e0:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *
-     * 2. PREPARE_JOIN at e1:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *    + (30,35] | {n40,n50,n60}     | e1 | ACTIVE
-     *    + (35,40] | {n40,n50,n60}     | e1 | ACTIVE
-     *
-     * 3. START_JOIN at e2:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *    + (10,20] | {n20,n30,n35,n40} | e2 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *    + (20,30] | {n30,n35,n40,n50} | e2 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *      (30,35] | {n40,n50,n60}     | e1 | ACTIVE
-     *    + (30,35] | {n35,n40,n50,n60} | e2 | ACTIVE
-     *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
-     *
-     * 4. MID_JOIN at e3 [*]:
-     *
-     *    S (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n35,n40} | e2 | ACTIVE
-     *    S (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n35,n40,n50} | e2 | ACTIVE
-     *    S (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *    S (30,35] | {n40,n50,n60}     | e1 | SEALED
-     *      (30,35] | {n35,n40,n50,n60} | e2 | ACTIVE
-     *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
-     *
-     * 5. FINISH_JOIN at e4:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n35,n40} | e2 | ACTIVE
-     *    + (10,20] | {n20,n30,n35}     | e4 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n35,n40,n50} | e2 | ACTIVE
-     *    + (20,30] | {n30,n35,n40}     | e4 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,35] | {n40,n50,n60}     | e1 | SEALED
-     *      (30,35] | {n35,n40,n50,n60} | e2 | ACTIVE
-     *    + (30,35] | {n35,n40,n50}     | e4 | ACTIVE
-     *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
-     *
-     * 6. RETIRE_SINGLE_NODE_SEQUENCE:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *    S (10,20] | {n20,n30,n35,n40} | e2 | SEALED
-     *      (10,20] | {n20,n30,n35}     | e4 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *    S (20,30] | {n30,n35,n40,n50} | e2 | SEALED
-     *      (20,30] | {n30,n35,n40}     | e4 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,35] | {n40,n50,n60}     | e1 | SEALED
-     *    S (30,35] | {n35,n40,n50,n60} | e2 | SEALED
-     *      (30,35] | {n35,n40,n50}     | e4 | ACTIVE
-     *      (35,40] | {n40,n50,n60}     | e1 | ACTIVE
-     *
-     * [*] At this stage, after sealing the shards, we stream the sstables.
-     * All the offsets belonging to these sealed shards get stripped from
-     * stats component of streamed sstables. Otherwise, the new node
-     * won't be able to compact them or mark them as reconciled/repaired -
-     * it is rightfully unaware of the sealed shards.
+     * Sealing logic. The shards to seal at a step are those marked SEALING by the transformation committed at the given epoch.
      */
 
-    /**
-     * Seal the shards obsoleted by bootstrap before the new node starts streaming.
-     */
-    public static void sealShardsAtMidJoin(ClusterMetadata metadata, MovementMap movements)
+    public static void seal(ClusterMetadata metadata, Epoch markedSealingAt)
     {
-        seal(discoverShardsAtMidJoinOrReplace(metadata, movements), metadata.epoch);
+        seal(metadata, markedSealingAt, null);
     }
 
-    /**
-     * Seal the intermediate, over-replicated shards created during START_JOIN and obsoleted by FINISH_JOIN.
-     */
-    public static void sealShardsAtFinishJoin(ClusterMetadata metadata, long finishEpoch, PlacementDeltas finishDelta)
+    public static void seal(ClusterMetadata metadata, Epoch markedSealingAt, @Nullable NodeId withoutNode)
     {
-        seal(discoverShardsAtFinishJoinOrReplace(metadata, finishEpoch, finishDelta, null), metadata.epoch);
-    }
-
-    /*
-     * REPLACE sequence illustrated. Stages in which write placements
-     * remain unchanged, and only read placements change, are skipped
-     * here as irrelevant to sharding / sealing.
-     *
-     * There is a tracked keyspace with RF=3.
-     * Node n40 is dead, and is being replaced with $n40.
-     *
-     * 1. Initial state at e0:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *
-     * 2. START_REPLACE at e1:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *    + (10,20] | {n20,n30,n40,$n40}| e1 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *    + (20,30] | {n30,n40,$n40,n50}| e1 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *    + (30,40] | {n40,$n40,n50,n60}| e1 | ACTIVE
-     *
-     * 3. MID_REPLACE at e2 [*]:
-     *
-     *    S (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n40,$n40}| e1 | ACTIVE
-     *    S (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n40,$n40,n50}| e1 | ACTIVE
-     *    S (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,40] | {n40,$n40,n50,n60}| e1 | ACTIVE
-     *
-     * 4. FINISH_REPLACE at e3:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n40,$n40}| e1 | ACTIVE
-     *    + (10,20] | {n20,n30,$n40}    | e3 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n40,$n40,n50}| e1 | ACTIVE
-     *    + (20,30] | {n30,$n40,n50}    | e3 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,40] | {n40,$n40,n50,n60}| e1 | ACTIVE
-     *    + (30,40] | {$n40,n50,n60}    | e3 | ACTIVE
-     *
-     * 5. RETIRE_SINGLE_NODE_SEQUENCE:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *    S (10,20] | {n20,n30,n40,$n40}| e1 | SEALED
-     *      (10,20] | {n20,n30,$n40}    | e3 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *    S (20,30] | {n30,n40,$n40,n50}| e1 | SEALED
-     *      (20,30] | {n30,$n40,n50}    | e3 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *    S (30,40] | {n40,$n40,n50,n60}| e1 | SEALED
-     *      (30,40] | {$n40,n50,n60}    | e3 | ACTIVE
-     *
-     * [*] At this stage, after sealing the shards, we stream the sstables.
-     * Non-repaired (not fully reconciled) SSTables must be split into
-     * fully reconciled part and non-reconciled part. When streaming the
-     * former, we will strip all the log offsets from their metadata.
-     * Otherwise, the new node won't be able to compact them or mark them
-     * as reconciled/repaired - it is rightfully unaware of the sealed shards.
-     * If we don't split them into two parts, then we risk being unable to
-     * rebuild and filter any of the streamed SSTables on the receiving node.
-     */
-
-    /**
-     * Seal the shards obsoleted by host replacement before the replacement node starts streaming.
-     * The {@code deadNode} node cannot participate in the sealing.
-     */
-    public static void sealShardsAtMidReplace(ClusterMetadata metadata, MovementMap movements, @Nonnull NodeId deadNode)
-    {
-        seal(discoverShardsAtMidJoinOrReplace(metadata, movements), deadNode, metadata.epoch);
-    }
-
-    /**
-     * Seal the intermediate, over-replicated shards created during START_REPLACE and obsoleted by FINISH_REPLACE.
-     * The {@code deadNode} node cannot participate in the sealing.
-     */
-    public static void sealShardsAtFinishReplace(ClusterMetadata metadata, long finishEpoch, PlacementDeltas finishDelta, @Nonnull NodeId deadNode)
-    {
-        seal(discoverShardsAtFinishJoinOrReplace(metadata, finishEpoch, finishDelta, deadNode), deadNode, metadata.epoch);
-    }
-
-    /**
-     * Discover all shards that need to be sealed at MID_JOIN or MID_REPLACE.
-     */
-    private static Set<ShardMetadata> discoverShardsAtMidJoinOrReplace(ClusterMetadata metadata, MovementMap movements)
-    {
-        List<Future<Set<ShardMetadata>>> futures = new ArrayList<>();
-
-        for (KeyspaceMetadata ksm : metadata.schema.getKeyspaces())
-        {
-            if (!ksm.params.replicationType.isTracked())
-                continue;
-
-            EndpointsByReplica acquired = movements.get(ksm.params.replication);
-            if (acquired.isEmpty()) // when the keyspace is not replicated to this DC
-                continue;
-
-            DataPlacement placement = metadata.placements.get(ksm.params.replication);
-
-            for (Map.Entry<Replica, EndpointsForRange> entry : acquired.entrySet())
-            {
-                Range<Token> range = entry.getKey().range();
-                Set<InetAddressAndPort> endpoints = entry.getValue().endpoints();
-                // cutoff: the epoch this node was added to the write placement for the range;
-                // shards over the range with sinceEpoch < cutoff are obsoleted by this bootstrap or replace.
-                long beforeEpoch = placement.writes.forRange(range).lastModified().getEpoch();
-                futures.add(FetchShards.fetch(ksm.name, beforeEpoch, range, endpoints));
-            }
-        }
-
-        Set<ShardMetadata> shards = new HashSet<>();
-        try
-        {
-            for (Set<ShardMetadata> fetched : FutureCombiner.allOf(futures).get(DatabaseDescriptor.getShardSealingTimeout(MILLISECONDS), MILLISECONDS))
-                shards.addAll(fetched);
-        }
-        catch (InterruptedException e)
-        {
-            throw new UncheckedInterruptedException(e);
-        }
-        catch (ExecutionException | TimeoutException e)
-        {
-            throw new RuntimeException("Failed to fetch shards to seal", e);
-        }
-        return shards;
-    }
-
-    /**
-     * Discover all shards that need to be sealed at FINISH_JOIN or FINISH_REPLACE.
-     */
-    private static Set<ShardMetadata> discoverShardsAtFinishJoinOrReplace(
-        ClusterMetadata metadata, long finishEpoch, PlacementDeltas finishDelta, @Nullable NodeId deadNode)
-    {
-        Set<ShardMetadata> shards = new HashSet<>();
-        for (KeyspaceMetadata ksm : metadata.schema.getKeyspaces())
-        {
-            if (!ksm.params.replicationType.isTracked())
-                continue;
-
-            DataPlacement placement = metadata.placements.get(ksm.params.replication);
-            finishDelta.get(ksm.params.replication).writes.removals.flattenValues().forEach(removed -> {
-                Set<Integer> nodeIDs = new HashSet<>();
-                for (InetAddressAndPort ep : placement.writes.forRange(removed.range()).endpoints())
-                    nodeIDs.add(metadata.directory.peerId(ep).id());
-                nodeIDs.add(deadNode != null ? deadNode.id() : metadata.directory.peerId(removed.endpoint()).id());
-                Participants participants = new Participants(nodeIDs);
-
-                MutationTrackingService.instance().forEachShardInKeyspace(ksm.name, shard -> {
-                    if (shard.sinceEpoch < finishEpoch
-                        && shard.range.equals(removed.range())
-                        && shard.participants.equals(participants)
-                        && !shard.isSealed())
-                        shards.add(new ShardMetadata(shard.keyspace, shard.sinceEpoch, shard.range, shard.participants));
-                });
-            });
-        }
-        return shards;
-    }
-
-    /*
-     * UNBOOTSTRAP and REMOVENODE sequences illustrated (same sequence as far as sharding is concerned).
-     * Stages in which write placements remain unchanged, and only read placements change, are skipped
-     * here as irrelevant to sharding / sealing.
-     *
-     * There is a tracked keyspace with RF=3.
-     * A node n40 with token=40 is removed in the middle of the ring.
-     *
-     * 1. Initial state at e0:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
-     *
-     * 2. START_LEAVE at e1:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | ACTIVE
-     *    + (10,20] | {n20,n30,n40,n50} | e1 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | ACTIVE
-     *    + (20,30] | {n30,n40,n50,n60} | e1 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | ACTIVE
-     *    + (30,40] | {n40,n50,n60,n70} | e1 | ACTIVE
-     *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
-     *
-     * 3. MID_LEAVE at e2 [*]:
-     *
-     *    S (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n40,n50} | e1 | ACTIVE
-     *    S (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n40,n50,n60} | e1 | ACTIVE
-     *    S (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,40] | {n40,n50,n60,n70} | e1 | ACTIVE
-     *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
-     *
-     * 4. FINISH_LEAVE at e3:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *      (10,20] | {n20,n30,n40,n50} | e1 | ACTIVE
-     *    + (10,20] | {n20,n30,n50}     | e3 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *      (20,30] | {n30,n40,n50,n60} | e1 | ACTIVE
-     *    + (20,30] | {n30,n50,n60}     | e3 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *      (30,40] | {n40,n50,n60,n70} | e1 | ACTIVE
-     *      (40,50] | {n50,n60,n70}     | e0 | ACTIVE
-     *    + (30,50] | {n50,n60,n70}     | e3 | ACTIVE
-     *
-     * 5. RETIRE_SINGLE_NODE_SEQUENCE:
-     *
-     *      (10,20] | {n20,n30,n40}     | e0 | SEALED
-     *    S (10,20] | {n20,n30,n40,n50} | e1 | SEALED
-     *      (10,20] | {n20,n30,n50}     | e3 | ACTIVE
-     *      (20,30] | {n30,n40,n50}     | e0 | SEALED
-     *    S (20,30] | {n30,n40,n50,n60} | e1 | SEALED
-     *      (20,30] | {n30,n50,n60}     | e3 | ACTIVE
-     *      (30,40] | {n40,n50,n60}     | e0 | SEALED
-     *    S (30,40] | {n40,n50,n60,n70} | e1 | SEALED
-     *    S (40,50] | {n50,n60,n70}     | e0 | SEALED
-     *      (30,50] | {n50,n60,n70}     | e3 | ACTIVE
-     *
-     * [*] At this stage, after sealing the shards, we stream the sstables.
-     * Non-repaired (not fully reconciled) SSTables must be split into
-     * fully reconciled part and non-reconciled part. When streaming the
-     * former, we will strip all the log offsets from their metadata.
-     * Otherwise, the new node won't be able to compact them or mark them
-     * as reconciled/repaired - it is rightfully unaware of the sealed shards.
-     * If we don't split them into two parts, then we risk being unable to
-     * rebuild and filter any of the streamed SSTables on the receiving node.
-     */
-
-    /**
-     * Seal the shards obsoleted by START_LEAVE before streaming, for both UNBOOTSTRAP and REMOVENODE.
-     */
-    public static void sealShardsAtMidLeave(ClusterMetadata metadata, PlacementDeltas startDelta, NodeId leavingOrDeparted, LeaveStreams.Kind kind)
-    {
-        InetAddressAndPort leavingOrDepartedEndpoint = metadata.directory.endpoint(leavingOrDeparted);
-
-        List<Future<Set<ShardMetadata>>> futures = new ArrayList<>();
-        for (KeyspaceMetadata ksm : metadata.schema.getKeyspaces())
-        {
-            if (!ksm.params.replicationType.isTracked())
-                continue;
-
-            DataPlacement placement = metadata.placements.get(ksm.params.replication);
-            startDelta.get(ksm.params.replication).writes.additions.flattenValues().forEach(added -> {
-                Range<Token> range = added.range();
-                long beforeEpoch = placement.writes.forRange(range).lastModified().getEpoch();
-                Set<InetAddressAndPort> survivors = new HashSet<>(placement.writes.forRange(range).endpoints());
-                survivors.remove(leavingOrDepartedEndpoint);
-                futures.add(FetchShards.fetch(ksm.name, beforeEpoch, range, survivors));
-            });
-        }
-
-        Set<ShardMetadata> shards = new HashSet<>();
-        try
-        {
-            for (Set<ShardMetadata> fetched : FutureCombiner.allOf(futures).get(DatabaseDescriptor.getShardSealingTimeout(MILLISECONDS), MILLISECONDS))
-                for (ShardMetadata shard : fetched)
-                    if (shard.participants.contains(leavingOrDeparted.id()))
-                        shards.add(shard);
-        }
-        catch (InterruptedException e)
-        {
-            throw new UncheckedInterruptedException(e);
-        }
-        catch (ExecutionException | TimeoutException e)
-        {
-            throw new RuntimeException("Failed to fetch shards to seal for leave", e);
-        }
-
-        seal(shards, kind == LeaveStreams.Kind.UNBOOTSTRAP ? null : leavingOrDeparted, metadata.epoch);
-    }
-
-    /**
-     * Seal the shards obsoleted by FINISH_LEAVE, for both UNBOOTSTRAP and REMOVENODE: the departed node's
-     * over-replicated generations created during START_LEAVE, plus the merge-half folded into its range.
-     */
-    public static void sealShardsAtFinishLeave(ClusterMetadata metadata, long finishEpoch, PlacementDeltas finishDelta, NodeId leavingOrDeparted, LeaveStreams.Kind kind)
-    {
-        InetAddressAndPort leavingOrDepartedEndpoint = metadata.directory.endpoint(leavingOrDeparted);
-
-        List<Future<Set<ShardMetadata>>> futures = new ArrayList<>();
-        for (KeyspaceMetadata ksm : metadata.schema.getKeyspaces())
-        {
-            if (!ksm.params.replicationType.isTracked())
-                continue;
-
-            DataPlacement placement = metadata.placements.get(ksm.params.replication);
-            RangesAtEndpoint removals = finishDelta.get(ksm.params.replication).writes.removals.get(leavingOrDepartedEndpoint);
-            for (Replica removedReplica : removals)
-            {
-                // FINISH_LEAVE merges the leavingOrDeparted node's (pre-merge) range with an adjacent one. Query the *merged*
-                // range (not the pre-merge range) so discovery covers both the leavingOrDeparted node's own obsoleted
-                // generations and the merge-half - the adjacent pre-merge range folded into the merged range, whose
-                // shard never listed the leavingOrDeparted node. matchRange() yields the containing merged group + its
-                // current (survivor) write endpoints.
-                VersionedEndpoints.ForRange group = placement.writes.matchRange(removedReplica.range());
-                Range<Token> mergedRange = group.range();
-                Set<InetAddressAndPort> survivors = new HashSet<>(group.endpoints());
-                survivors.remove(leavingOrDepartedEndpoint);
-                futures.add(FetchShards.fetch(ksm.name, finishEpoch, mergedRange, survivors));
-            }
-        }
-
-        Set<ShardMetadata> shards = new HashSet<>();
-        try
-        {
-            for (Set<ShardMetadata> fetched : FutureCombiner.allOf(futures).get(DatabaseDescriptor.getShardSealingTimeout(MILLISECONDS), MILLISECONDS))
-                shards.addAll(fetched);
-        }
-        catch (InterruptedException e)
-        {
-            throw new UncheckedInterruptedException(e);
-        }
-        catch (ExecutionException | TimeoutException e)
-        {
-            throw new RuntimeException("Failed to fetch shards to seal for leave finish", e);
-        }
-
-        seal(shards, kind == LeaveStreams.Kind.UNBOOTSTRAP ? null : leavingOrDeparted, metadata.epoch);
-    }
-
-    /*
-     * Sealing logic.
-     */
-
-    private static void seal(Set<ShardMetadata> shards, Epoch epoch)
-    {
-        seal(shards, null, epoch);
-    }
-
-    private static void seal(Set<ShardMetadata> shards, @Nullable NodeId withoutNode, Epoch epoch)
-    {
-        awaitEpoch(shards, withoutNode, epoch); // wait for all involved replicas to catch up to the relevant TCM epoch
-        initiate(shards, withoutNode);          // ACTIVE -> SEALING for each Shard
-        drain(shards, withoutNode);             // drain in-flight local writes
-        reconcile(shards, withoutNode);         // wait for logs to reconcile
-        complete(shards, withoutNode);          // SEALING -> SEALED for each Shard
+        Set<ShardMetadata> shards = metadata.mutationTrackingShards.markedSealingAt(markedSealingAt);
+        awaitEpoch(shards, withoutNode, markedSealingAt); // wait for all involved replicas to mirror the shards marked SEALING
+        drain(shards, withoutNode);                       // drain in-flight local writes
+        reconcile(shards, withoutNode);                   // wait for logs to reconcile
+        complete(shards);                                 // SEALING -> SEALED for each Shard
     }
 
     /**
@@ -584,11 +460,6 @@ public final class SealingCoordinator
         private final Set<InetAddressAndPort> succeeded = ConcurrentHashMap.newKeySet();
         private final Map<InetAddressAndPort, RequestFailure> failures = new ConcurrentHashMap<>();
         private final Predicate<T> successCondition;
-
-        public StepCallback(Collection<InetAddressAndPort> endpoints, String operation)
-        {
-            this(endpoints, operation, payload -> true);
-        }
 
         public StepCallback(Collection<InetAddressAndPort> endpoints, String operation, Predicate<T> successCondition)
         {
@@ -645,6 +516,10 @@ public final class SealingCoordinator
             return true;
         }
     }
+
+    private static final int MAX_RETRIES = CassandraRelevantProperties.SHARD_SEALING_RETRIES.getInt();
+    private static final long INITIAL_BACKOFF_MS = 200;
+    private static final long MAX_BACKOFF_MS = 2000;
 
     private static void executeWithRetry(
         String operationName,
@@ -716,13 +591,20 @@ public final class SealingCoordinator
         }
     }
 
-    /**
-     * Fence allocation on every participant of the obsoleted shard (ACTIVE -> SEALING).
-     */
-    private static void initiate(Set<ShardMetadata> shards, @Nullable NodeId withoutNode)
+    private static long sleepWithBackoff(long currentBackoffMs)
     {
-        executeWithRetry("initiating sealing", shards, withoutNode, (shard, endpoints) ->
-            InitSealing.initiate(shard.keyspace, shard.sinceEpoch, shard.range, endpoints));
+        if (currentBackoffMs > 0)
+        {
+            try
+            {
+                Thread.sleep(currentBackoffMs);
+            }
+            catch (InterruptedException e)
+            {
+                throw new UncheckedInterruptedException(e);
+            }
+        }
+        return Math.min(MAX_BACKOFF_MS, (long) (currentBackoffMs * 1.5));
     }
 
     private static void drain(Set<ShardMetadata> shards, @Nullable NodeId withoutNode)
@@ -815,154 +697,17 @@ public final class SealingCoordinator
     }
 
     /**
-     * Promote every participant of the (drained and reconciled) shard from SEALING to SEALED.
+     * Mark the (drained and reconciled) shards SEALED in cluster metadata.
      */
-    private static void complete(Set<ShardMetadata> shards, @Nullable NodeId withoutNode)
+    private static void complete(Set<ShardMetadata> shards)
     {
-        executeWithRetry("completing sealing", shards, withoutNode, (shard, endpoints) ->
-            CompleteSealing.complete(shard.keyspace, shard.sinceEpoch, shard.range, endpoints));
-    }
+        if (shards.isEmpty())
+            return;
 
-    /**
-     * A bootstrapping node knows nothing about the shards that currently exist,
-     * so it must collect the list of shards from the existing replicas before
-     * it can proceed with the rest of the sealing steps.
-     */
-    public static final class FetchShards
-    {
-        public static final class Request
-        {
-            final String keyspace;
-            final long beforeEpoch;
-            final Range<Token> range;
-
-            Request(String keyspace, long beforeEpoch, Range<Token> range)
-            {
-                this.keyspace = keyspace;
-                this.beforeEpoch = beforeEpoch;
-                this.range = range;
-            }
-        }
-
-        public static final class Response
-        {
-            final Set<ShardMetadata> shards;
-
-            Response(Set<ShardMetadata> shards)
-            {
-                this.shards = shards;
-            }
-        }
-
-        /**
-         * Query all replicas in a group in parallel for the shards over {@code ranges} obsoleted by an
-         * in-flight topology change (those with {@code sinceEpoch < beforeEpoch}). Resembles
-         * {@link ShardMetadataRequest#queryPeers}, but waits for every (live) replica to respond and
-         * merges their deduplicated shards rather than taking the first response.
-         */
-        private static AsyncPromise<Set<ShardMetadata>> fetch(
-            String keyspace, long beforeEpoch, Range<Token> range, Set<InetAddressAndPort> endpoints)
-        {
-            checkArgument(!endpoints.isEmpty());
-            AsyncPromise<Set<ShardMetadata>> promise = new AsyncPromise<>();
-            Set<ShardMetadata> merged = ConcurrentHashMap.newKeySet();
-
-            RequestCallback<Response> callback = new RequestCallback<>()
-            {
-                private final AtomicInteger remaining = new AtomicInteger(endpoints.size());
-
-                @Override
-                public void onResponse(Message<Response> msg)
-                {
-                    merged.addAll(msg.payload.shards);
-                    if (remaining.decrementAndGet() == 0)
-                        promise.trySuccess(merged);
-                }
-
-                @Override
-                public void onFailure(InetAddressAndPort from, RequestFailure failure)
-                {
-                    // happy path assumes all replicas are up; fail the whole fetch if any can't respond
-                    promise.tryFailure(new RuntimeException(format("Failed to fetch shards to seal from %s for keyspace %s: %s", from, keyspace, failure)));
-                }
-
-                @Override
-                public boolean invokeOnFailure()
-                {
-                    return true;
-                }
-            };
-
-            Message<Request> message = Message.out(Verb.MT_FETCH_SHARDS_REQ, new Request(keyspace, beforeEpoch, range));
-            for (InetAddressAndPort peer : endpoints)
-                MessagingService.instance().sendWithCallback(message, peer, callback);
-
-            return promise;
-        }
-
-        public static final IVerbHandler<Request> verbHandler = message ->
-        {
-            MutationTrackingService.ensureEnabled();
-            Request request = message.payload;
-            Set<ShardMetadata> shards = new HashSet<>();
-            MutationTrackingService.instance().forEachShardInKeyspace(request.keyspace, shard -> {
-                if (shard.sinceEpoch < request.beforeEpoch
-                    && request.range.intersects(shard.range)
-                    && !shard.isSealed())
-                    shards.add(new ShardMetadata(shard.keyspace, shard.sinceEpoch, shard.range, shard.participants));
-            });
-            MessagingService.instance().send(message.responseWith(new Response(shards)), message.from());
-        };
-
-        public static final VersionedSerializer<Request> requestSerializer = new VersionedSerializer<>()
-        {
-            @Override
-            public void serialize(Request r, DataOutputPlus out, Version version) throws IOException
-            {
-                out.writeUTF(r.keyspace);
-                out.writeLong(r.beforeEpoch);
-                AbstractBounds.tokenSerializer.serialize(r.range, out, version.messagingVersion());
-            }
-
-            @Override
-            public Request deserialize(DataInputPlus in, Version version) throws IOException
-            {
-                String keyspace = in.readUTF();
-                long beforeEpoch = in.readLong();
-                Range<Token> range = (Range<Token>) AbstractBounds.tokenSerializer.deserialize(in, IPartitioner.global(), version.messagingVersion());
-                return new Request(keyspace, beforeEpoch, range);
-            }
-
-            @Override
-            public long serializedSize(Request r, Version version)
-            {
-                long size = TypeSizes.sizeof(r.keyspace);
-                size += TypeSizes.sizeof(r.beforeEpoch);
-                size += AbstractBounds.tokenSerializer.serializedSize(r.range, version.messagingVersion());
-                return size;
-            }
-        };
-
-        public static final VersionedSerializer<Response> responseSerializer = new VersionedSerializer<>()
-        {
-            @Override
-            public void serialize(Response r, DataOutputPlus out, Version version) throws IOException
-            {
-                CollectionSerializers.serializeCollection(r.shards, out, version, ShardMetadata.serializer);
-            }
-
-            @Override
-            public Response deserialize(DataInputPlus in, Version version) throws IOException
-            {
-                return new Response(CollectionSerializers.deserializeSet(in, version, ShardMetadata.serializer));
-            }
-
-            @Override
-            public long serializedSize(Response r, Version version)
-            {
-                return CollectionSerializers.serializedCollectionSize(r.shards, version, ShardMetadata.serializer);
-            }
-        };
+        Map<String, Set<ShardKey>> keys = new HashMap<>();
+        for (ShardMetadata shard : shards)
+            keys.computeIfAbsent(shard.keyspace, k -> new HashSet<>()).add(new ShardKey(shard.range, shard.sinceEpoch));
+        ClusterMetadataService.instance().commit(new MarkShardsSealed(keys));
     }
 
     public static final class AwaitEpoch
@@ -1002,7 +747,7 @@ public final class SealingCoordinator
         public static final IVerbHandler<Request> verbHandler = message -> {
             MutationTrackingService.ensureEnabled();
             Request request = message.payload;
-            boolean applied = MutationTrackingService.instance().hasAppliedEpoch(request.epoch);
+            boolean applied = MutationTrackingService.instance().hasAppliedShards(request.epoch);
             MessagingService.instance().send(message.responseWith(new Response(applied)), message.from());
             ClusterMetadata metadata = ClusterMetadata.current();
             if (!applied && metadata.epoch.isBefore(request.epoch))
@@ -1048,101 +793,6 @@ public final class SealingCoordinator
             public long serializedSize(Response r)
             {
                 return TypeSizes.sizeof(r.applied);
-            }
-        };
-    }
-
-    public static final class InitSealing
-    {
-        public static final class Request
-        {
-            final String keyspace;
-            final long sinceEpoch;
-            final Range<Token> range;
-
-            Request(String keyspace, long sinceEpoch, Range<Token> range)
-            {
-                this.keyspace = keyspace;
-                this.sinceEpoch = sinceEpoch;
-                this.range = range;
-            }
-        }
-
-        // cannot use NoPayload, because its serializer cannot be wrapped inside mtEmbedded()
-        public static final class Response
-        {
-            private static final Response instance = new Response();
-        }
-
-        /**
-         * Tell every participant of an obsoleted shard to fence id allocation (mark it SEALING)
-         */
-        private static StepCallback<Response> initiate(
-            String keyspace, long sinceEpoch, Range<Token> range, Collection<InetAddressAndPort> endpoints)
-        {
-            checkArgument(!endpoints.isEmpty());
-
-            StepCallback<Response> callback = new StepCallback<>(endpoints, "initiate sealing for keyspace " + keyspace);
-            Message<Request> message = Message.out(Verb.MT_INIT_SEALING_REQ, new Request(keyspace, sinceEpoch, range));
-            for (InetAddressAndPort peer : endpoints)
-                MessagingService.instance().sendWithCallback(message, peer, callback);
-
-            return callback;
-        }
-
-        public static final IVerbHandler<Request> verbHandler = message -> {
-            MutationTrackingService.ensureEnabled();
-            Request request = message.payload;
-            MutationTrackingService.instance().markShardSealing(request.keyspace, request.sinceEpoch, request.range);
-            MessagingService.instance().send(message.responseWith(Response.instance), message.from());
-        };
-
-        public static final VersionedSerializer<Request> requestSerializer = new VersionedSerializer<>()
-        {
-            @Override
-            public void serialize(Request r, DataOutputPlus out, Version version) throws IOException
-            {
-                out.writeUTF(r.keyspace);
-                out.writeLong(r.sinceEpoch);
-                AbstractBounds.tokenSerializer.serialize(r.range, out, version.messagingVersion());
-            }
-
-            @Override
-            public Request deserialize(DataInputPlus in, Version version) throws IOException
-            {
-                String keyspace = in.readUTF();
-                long sinceEpoch = in.readLong();
-                Range<Token> range = (Range<Token>) AbstractBounds.tokenSerializer.deserialize(in, IPartitioner.global(), version.messagingVersion());
-                return new Request(keyspace, sinceEpoch, range);
-            }
-
-            @Override
-            public long serializedSize(Request r, Version version)
-            {
-                long size = TypeSizes.sizeof(r.keyspace);
-                size += TypeSizes.sizeof(r.sinceEpoch);
-                size += AbstractBounds.tokenSerializer.serializedSize(r.range, version.messagingVersion());
-                return size;
-            }
-        };
-
-        public static final UnversionedSerializer<Response> responseSerializer = new UnversionedSerializer<>()
-        {
-            @Override
-            public void serialize(Response r, DataOutputPlus out)
-            {
-            }
-
-            @Override
-            public Response deserialize(DataInputPlus in)
-            {
-                return Response.instance;
-            }
-
-            @Override
-            public long serializedSize(Response r)
-            {
-                return 0;
             }
         };
     }
@@ -1496,102 +1146,6 @@ public final class SealingCoordinator
             public long serializedSize(Response r)
             {
                 return TypeSizes.sizeof(r.witnessed);
-            }
-        };
-    }
-
-    public static final class CompleteSealing
-    {
-        public static final class Request
-        {
-            final String keyspace;
-            final long sinceEpoch;
-            final Range<Token> range;
-
-            Request(String keyspace, long sinceEpoch, Range<Token> range)
-            {
-                this.keyspace = keyspace;
-                this.sinceEpoch = sinceEpoch;
-                this.range = range;
-            }
-        }
-
-        // cannot use NoPayload, because its serializer cannot be wrapped inside mtEmbedded()
-        public static final class Response
-        {
-            private static final Response instance = new Response();
-        }
-
-        /**
-         * Tell every participant of a sealing shard to promote it from SEALING to SEALED.
-         */
-        private static StepCallback<Response> complete(
-            String keyspace, long sinceEpoch, Range<Token> range, Collection<InetAddressAndPort> endpoints)
-        {
-            checkArgument(!endpoints.isEmpty());
-
-            StepCallback<Response> callback = new StepCallback<>(endpoints, "complete sealing for keyspace " + keyspace);
-            Message<Request> message = Message.out(Verb.MT_COMPLETE_SEALING_REQ, new Request(keyspace, sinceEpoch, range));
-            for (InetAddressAndPort peer : endpoints)
-                MessagingService.instance().sendWithCallback(message, peer, callback);
-
-            return callback;
-        }
-
-        public static final IVerbHandler<Request> verbHandler = message -> {
-            MutationTrackingService.ensureEnabled();
-            Request request = message.payload;
-
-            MutationTrackingService.instance().markShardSealed(request.keyspace, request.sinceEpoch, request.range);
-            MessagingService.instance().send(message.responseWith(Response.instance), message.from());
-        };
-
-        public static final VersionedSerializer<Request> requestSerializer = new VersionedSerializer<>()
-        {
-            @Override
-            public void serialize(Request r, DataOutputPlus out, Version version) throws IOException
-            {
-                out.writeUTF(r.keyspace);
-                out.writeLong(r.sinceEpoch);
-                AbstractBounds.tokenSerializer.serialize(r.range, out, version.messagingVersion());
-            }
-
-            @Override
-            public Request deserialize(DataInputPlus in, Version version) throws IOException
-            {
-                String keyspace = in.readUTF();
-                long sinceEpoch = in.readLong();
-                Range<Token> range = (Range<Token>) AbstractBounds.tokenSerializer.deserialize(in, IPartitioner.global(), version.messagingVersion());
-                return new Request(keyspace, sinceEpoch, range);
-            }
-
-            @Override
-            public long serializedSize(Request r, Version version)
-            {
-                long size = TypeSizes.sizeof(r.keyspace);
-                size += TypeSizes.sizeof(r.sinceEpoch);
-                size += AbstractBounds.tokenSerializer.serializedSize(r.range, version.messagingVersion());
-                return size;
-            }
-        };
-
-        public static final UnversionedSerializer<Response> responseSerializer = new UnversionedSerializer<>()
-        {
-            @Override
-            public void serialize(Response r, DataOutputPlus out)
-            {
-            }
-
-            @Override
-            public Response deserialize(DataInputPlus in)
-            {
-                return Response.instance;
-            }
-
-            @Override
-            public long serializedSize(Response r)
-            {
-                return 0;
             }
         };
     }

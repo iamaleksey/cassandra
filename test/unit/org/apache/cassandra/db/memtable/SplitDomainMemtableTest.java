@@ -147,7 +147,7 @@ public class SplitDomainMemtableTest
         // An untracked write carries no mutation id, which is what keeps coordinator log offsets off the sstable a
         // commit-log-domain memtable flushes. MigrationRouter guarantees the two agree for a base table.
         MutationId id = domain.isJournal()
-                        ? MutationTrackingService.instance().nextMutationId(metadata.keyspace, key.getToken())
+                        ? MutationTrackingService.instance().nextMutationId(metadata.keyspace, key.getToken()).id
                         : MutationId.none();
         SimpleBuilders.MutationBuilder builder = new SimpleBuilders.MutationBuilder(id, metadata.keyspace, key);
         builder.timestamp(timestamp);
@@ -415,7 +415,7 @@ public class SplitDomainMemtableTest
 
         TableMetadata metadata = cfs.metadata();
         DecoratedKey key = metadata.partitioner.decorateKey(ByteBufferUtil.bytes(1));
-        MutationId id = MutationTrackingService.instance().nextMutationId(metadata.keyspace, key.getToken());
+        MutationId id = MutationTrackingService.instance().nextMutationId(metadata.keyspace, key.getToken()).id;
         SimpleBuilders.MutationBuilder builder = new SimpleBuilders.MutationBuilder(id, metadata.keyspace, key);
         builder.update(metadata).row().add("v", 1);
         PartitionUpdate update = builder.build().getPartitionUpdate(metadata);

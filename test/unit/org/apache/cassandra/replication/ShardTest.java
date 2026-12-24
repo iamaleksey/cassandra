@@ -18,8 +18,9 @@
 package org.apache.cassandra.replication;
 
 import java.io.IOException;
-import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.LongSupplier;
 
 import org.agrona.collections.MutableInteger;
@@ -36,6 +37,9 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class ShardTest
 {
@@ -65,25 +69,62 @@ public class ShardTest
     }
 
     @Test
-    public void testPersistAndLoadSingleShard()
+    public void testPersistAndLoadLogs()
     {
         Range<Token> range = new Range<>(tk("a"), tk("z"));
         Participants participants = new Participants(List.of(LOCAL_HOST_ID, REMOTE_HOST_ID_1, REMOTE_HOST_ID_2));
         MutableInteger logId = new MutableInteger();
         LongSupplier logIdProvider = () -> CoordinatorLogId.asLong(LOCAL_HOST_ID, logId.getAndIncrement());
 
-        Shard original = new Shard(LOCAL_HOST_ID, KEYSPACE, 1L, range, participants, logIdProvider, (s, l) -> {});
-        original.persistToSystemTables();
+        Shard original = Shard.load(LOCAL_HOST_ID, KEYSPACE, 1L, range, participants, ShardState.ACTIVE, logIdProvider, (s, l) -> {});
+        original.persistLogsToSystemTable();
 
-        ArrayList<Shard> loadedShards = Shard.loadFromSystemTables(LOCAL_HOST_ID, logIdProvider, (s, l) -> {});
-        assertEquals(1, loadedShards.size());
-        Shard loaded = loadedShards.get(0);
+        Shard loaded = Shard.load(LOCAL_HOST_ID, KEYSPACE, 1L, range, participants, ShardState.ACTIVE, logIdProvider, (s, l) -> {});
 
-        assertEquals(original.localNodeId, loaded.localNodeId);
-        assertEquals(original.keyspace, loaded.keyspace);
-        assertEquals(original.range, loaded.range);
-        assertEquals(original.participants, loaded.participants);
-        // TODO: compare the coordinator logs
+        Set<CoordinatorLogId> originalLogs = new HashSet<>();
+        original.forEachLog(log -> originalLogs.add(log.logId));
+        Set<CoordinatorLogId> loadedLogs = new HashSet<>();
+        loaded.forEachLog(log -> loadedLogs.add(log.logId));
+
+        assertEquals(originalLogs.size() + 1, loadedLogs.size());
+        assertTrue(loadedLogs.containsAll(originalLogs));
+        assertTrue(loadedLogs.contains(loaded.currentLocalLog().logId));
+    }
+
+    @Test
+    public void testLoadNonActiveShardCreatesNoLocalLog()
+    {
+        Range<Token> range = new Range<>(tk("a"), tk("z"));
+        Participants participants = new Participants(List.of(LOCAL_HOST_ID, REMOTE_HOST_ID_1, REMOTE_HOST_ID_2));
+        MutableInteger logId = new MutableInteger();
+        LongSupplier logIdProvider = () -> CoordinatorLogId.asLong(LOCAL_HOST_ID, logId.getAndIncrement());
+
+        Shard original = Shard.load(LOCAL_HOST_ID, KEYSPACE, 2L, range, participants, ShardState.ACTIVE, logIdProvider, (s, l) -> {});
+        original.persistLogsToSystemTable();
+        Set<CoordinatorLogId> persistedLogs = new HashSet<>();
+        original.forEachLog(log -> persistedLogs.add(log.logId));
+
+        for (ShardState state : new ShardState[]{ ShardState.DISABLED, ShardState.SEALING, ShardState.SEALED })
+        {
+            int allocatedLogIds = logId.get();
+            Shard loaded = Shard.load(LOCAL_HOST_ID, KEYSPACE, 2L, range, participants, state, logIdProvider, (s, l) -> {});
+
+            Set<CoordinatorLogId> loadedLogs = new HashSet<>();
+            loaded.forEachLog(log -> loadedLogs.add(log.logId));
+
+            assertEquals(persistedLogs, loadedLogs);
+            assertNull(loaded.currentLocalLog());
+            assertEquals(allocatedLogIds, logId.get());
+
+            try
+            {
+                loaded.nextMutationId();
+                fail("Expected IllegalStateException allocating an id on a " + state + " shard");
+            }
+            catch (IllegalStateException expected)
+            {
+            }
+        }
     }
 
     @Test

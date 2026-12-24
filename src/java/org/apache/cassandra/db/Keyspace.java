@@ -60,6 +60,7 @@ import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.metrics.KeyspaceMetrics;
 import org.apache.cassandra.repair.KeyspaceRepairManager;
 import org.apache.cassandra.replication.MutationTrackingService;
+import org.apache.cassandra.replication.MutationTrackingService.TrackedWrite;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -650,12 +651,14 @@ public class Keyspace
         if (TEST_FAIL_WRITES && getMetadata().name.equals(TEST_FAIL_WRITES_KS))
             throw new RuntimeException("Testing write failures");
 
+        TrackedWrite write = isReplay
+                           ? MutationTrackingService.instance().prepareReplay(mutation)
+                           : MutationTrackingService.instance().prepareWrite(mutation);
+
         boolean started;
         try (WriteContext ctx = trackedWriteHandler.beginWrite(mutation, !isReplay, isReplay))
         {
-            started = isReplay
-                      ? MutationTrackingService.instance().startWritingForReplay(mutation)
-                      : MutationTrackingService.instance().startWriting(mutation);
+            started = write != null && write.start();
 
             if (started || isReplay)
             {
@@ -685,13 +688,11 @@ public class Keyspace
 
                     cfs.getWriteHandler().write(mutation.id(), upd, ctx, true);
                 }
-
-
             }
         }
 
         if (started)
-            MutationTrackingService.instance().finishWriting(mutation);
+            write.finish();
 
 
         if (future != null)

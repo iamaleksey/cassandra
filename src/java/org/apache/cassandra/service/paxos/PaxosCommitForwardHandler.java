@@ -33,6 +33,7 @@ import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 
@@ -100,7 +101,7 @@ public class PaxosCommitForwardHandler implements IVerbHandler<PaxosCommitForwar
                                 proposal.mutation.id(), ksName, proposal.metadata().name, proposal.partitionKey());
                     Tracing.trace("Stripping mutation ID {} from forwarded PaxosCommit for {}.{} partition {} - keyspace is untracked at handler",
                                   proposal.mutation.id(), ksName, proposal.metadata().name, proposal.partitionKey());
-                    reconciled = proposal.withMutationId(MutationId.none());
+                    reconciled = proposal.withMutationIdAndShardEpoch(MutationId.none(), Epoch.EMPTY);
                 }
                 StorageProxy.commitPaxosUntracked(keyspace, reconciled, request.consistencyLevel,
                                                   true, Dispatcher.RequestTime.forImmediateExecution());

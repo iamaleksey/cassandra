@@ -42,6 +42,8 @@ import org.apache.cassandra.service.reads.tracked.TrackedRead;
 import org.apache.cassandra.service.reads.tracked.TrackedRead.Id;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher.RequestTime;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -86,7 +88,7 @@ public class PaxosCommitAndPrepare
                         commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
             Tracing.trace("Stripping mutation ID {} from PaxosCommitAndPrepare for {}.{} partition {} - keyspace migrated to untracked",
                           commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
-            commit = commit.withMutationId(MutationId.none());
+            commit = commit.withMutationIdAndShardEpoch(MutationId.none(), Epoch.EMPTY);
         }
 
         if (shouldBeTracked)
@@ -190,9 +192,9 @@ public class PaxosCommitAndPrepare
         @Override
         public void doVerb(Message<Request> message)
         {
-            ClusterMetadata metadata = ClusterMetadata.current();
-
             Agreed commit = message.payload.commit;
+            ClusterMetadata metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(ClusterMetadata.current(), message.from(), message.epoch());
+
             boolean coordinatorSaysTracked = !commit.mutation.id().isNone();
             metadata = MigrationRouter.checkPaxosCommitMigration(metadata, message, message.from(),
                                                                  commit.metadata().keyspace, commit.metadata().id,

@@ -18,10 +18,14 @@
 package org.apache.cassandra.repair.messages;
 
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 
+import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -29,9 +33,11 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.repair.RepairJobDesc;
 import org.apache.cassandra.replication.CoordinatorLogId;
+import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.Offsets;
 import org.apache.cassandra.replication.Version;
 import org.apache.cassandra.replication.VersionedSerializer;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.CollectionSerializers;
 
 /**
@@ -42,11 +48,11 @@ import org.apache.cassandra.utils.CollectionSerializers;
  */
 public class MutationTrackingSyncResponse extends RepairMessage
 {
-    /** Per-shard witnessed offsets: shard range -> (logId -> offsets) */
-    public final Map<Range<Token>, Map<CoordinatorLogId, Offsets.Immutable>> offsetsByShard;
+    /** Per-shard witnessed offsets: shard key -> (logId -> offsets) */
+    public final Map<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> offsetsByShard;
 
     public MutationTrackingSyncResponse(RepairJobDesc desc,
-                                        Map<Range<Token>, Map<CoordinatorLogId, Offsets.Immutable>> offsetsByShard)
+                                        Map<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> offsetsByShard)
     {
         super(desc);
         Objects.requireNonNull(offsetsByShard);
@@ -81,6 +87,14 @@ public class MutationTrackingSyncResponse extends RepairMessage
     private static final IVersionedSerializer<Map<CoordinatorLogId, Offsets.Immutable>> offsetsMapSerializer =
         IVersionedSerializer.from(CollectionSerializers.newMapSerializer(CoordinatorLogId.serializer, Offsets.serializer));
 
+    private static Map<Range<Token>, Map<CoordinatorLogId, Offsets.Immutable>> mergedByRange(
+        Map<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> offsetsByShard)
+    {
+        Map<Range<Token>, Map<CoordinatorLogId, Offsets.Immutable>> merged = new LinkedHashMap<>();
+        offsetsByShard.forEach((key, offsets) -> merged.computeIfAbsent(key.range, r -> new HashMap<>()).putAll(offsets));
+        return merged;
+    }
+
     @SuppressWarnings("unchecked")
     public static final VersionedSerializer<MutationTrackingSyncResponse> serializer = new VersionedSerializer<>()
     {
@@ -88,20 +102,46 @@ public class MutationTrackingSyncResponse extends RepairMessage
         public void serialize(MutationTrackingSyncResponse response, DataOutputPlus out, Version version) throws IOException
         {
             RepairJobDesc.serializer.serialize(response.desc, out, version.messagingVersion());
-            CollectionSerializers.serializeMap(
-                (Map<AbstractBounds<Token>, Map<CoordinatorLogId, Offsets.Immutable>>) (Map<?, ?>) response.offsetsByShard,
-                out, version.messagingVersion(), AbstractBounds.tokenSerializer, offsetsMapSerializer
-            );
+            if (version.isAtLeast(Version.V2))
+            {
+                out.writeUnsignedVInt32(response.offsetsByShard.size());
+                for (Map.Entry<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> entry : response.offsetsByShard.entrySet())
+                {
+                    AbstractBounds.tokenSerializer.serialize(entry.getKey().range, out, version.messagingVersion());
+                    out.writeUnsignedVInt(entry.getKey().sinceEpoch);
+                    offsetsMapSerializer.serialize(entry.getValue(), out, version.messagingVersion());
+                }
+            }
+            else
+            {
+                CollectionSerializers.serializeMap(
+                    (Map<AbstractBounds<Token>, Map<CoordinatorLogId, Offsets.Immutable>>) (Map<?, ?>) mergedByRange(response.offsetsByShard),
+                    out, version.messagingVersion(), AbstractBounds.tokenSerializer, offsetsMapSerializer
+                );
+            }
         }
 
         @Override
         public MutationTrackingSyncResponse deserialize(DataInputPlus in, Version version) throws IOException
         {
             RepairJobDesc desc = RepairJobDesc.serializer.deserialize(in, version.messagingVersion());
-            Map<AbstractBounds<Token>, Map<CoordinatorLogId, Offsets.Immutable>> raw =
-                CollectionSerializers.deserializeMap(in, version.messagingVersion(), AbstractBounds.tokenSerializer, offsetsMapSerializer);
-            Map<Range<Token>, Map<CoordinatorLogId, Offsets.Immutable>> offsetsByShard =
-                (Map<Range<Token>, Map<CoordinatorLogId, Offsets.Immutable>>) (Map<?, ?>) raw;
+            Map<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> offsetsByShard = new LinkedHashMap<>();
+            if (version.isAtLeast(Version.V2))
+            {
+                int size = in.readUnsignedVInt32();
+                for (int i = 0; i < size; i++)
+                {
+                    Range<Token> range = (Range<Token>) AbstractBounds.tokenSerializer.deserialize(in, IPartitioner.global(), version.messagingVersion());
+                    long sinceEpoch = in.readUnsignedVInt();
+                    offsetsByShard.put(new ShardKey(range, sinceEpoch), offsetsMapSerializer.deserialize(in, version.messagingVersion()));
+                }
+            }
+            else
+            {
+                Map<AbstractBounds<Token>, Map<CoordinatorLogId, Offsets.Immutable>> raw =
+                    CollectionSerializers.deserializeMap(in, version.messagingVersion(), AbstractBounds.tokenSerializer, offsetsMapSerializer);
+                raw.forEach((range, offsets) -> offsetsByShard.put(new ShardKey((Range<Token>) range, Epoch.EMPTY.getEpoch()), offsets));
+            }
             return new MutationTrackingSyncResponse(desc, offsetsByShard);
         }
 
@@ -109,10 +149,23 @@ public class MutationTrackingSyncResponse extends RepairMessage
         public long serializedSize(MutationTrackingSyncResponse response, Version version)
         {
             long size = RepairJobDesc.serializer.serializedSize(response.desc, version.messagingVersion());
-            size += CollectionSerializers.serializedMapSize(
-                        (Map<AbstractBounds<Token>, Map<CoordinatorLogId, Offsets.Immutable>>) (Map<?, ?>) response.offsetsByShard,
-                        version.messagingVersion(), AbstractBounds.tokenSerializer, offsetsMapSerializer
-                    );
+            if (version.isAtLeast(Version.V2))
+            {
+                size += TypeSizes.sizeofUnsignedVInt(response.offsetsByShard.size());
+                for (Map.Entry<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> entry : response.offsetsByShard.entrySet())
+                {
+                    size += AbstractBounds.tokenSerializer.serializedSize(entry.getKey().range, version.messagingVersion());
+                    size += TypeSizes.sizeofUnsignedVInt(entry.getKey().sinceEpoch);
+                    size += offsetsMapSerializer.serializedSize(entry.getValue(), version.messagingVersion());
+                }
+            }
+            else
+            {
+                size += CollectionSerializers.serializedMapSize(
+                            (Map<AbstractBounds<Token>, Map<CoordinatorLogId, Offsets.Immutable>>) (Map<?, ?>) mergedByRange(response.offsetsByShard),
+                            version.messagingVersion(), AbstractBounds.tokenSerializer, offsetsMapSerializer
+                        );
+            }
             return size;
         }
     };

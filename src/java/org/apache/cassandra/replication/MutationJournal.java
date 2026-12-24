@@ -502,7 +502,7 @@ public class MutationJournal
                                             .markDirty(tableId, segmentId, position);
                     // TODO (required): shouldReplay
                     if (newPUCollector == null)
-                        newPUCollector = new Mutation.PartitionUpdateCollector(value.id(), value.getKeyspaceName(), value.key());
+                        newPUCollector = new Mutation.PartitionUpdateCollector(value.id(), value.shardEpoch(), value.getKeyspaceName(), value.key());
                     newPUCollector.add(update);
                     // TODO (required): replayedCount
                 }

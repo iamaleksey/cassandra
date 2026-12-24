@@ -43,12 +43,14 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.replication.MutationId;
+import org.apache.cassandra.replication.MutationIdAndShardEpoch;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.service.paxos.Commit.Agreed;
 import org.apache.cassandra.service.paxos.Commit.Committed;
 import org.apache.cassandra.service.replication.migration.MigrationRouter;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
@@ -124,7 +126,7 @@ public class PaxosPrepareRefresh implements RequestCallbackWithFailure<PaxosPrep
                         commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
             Tracing.trace("Stripping mutation ID {} from PaxosPrepareRefresh for {}.{} partition {} - keyspace migrated to untracked",
                           commit.mutation.id(), commit.metadata().keyspace, commit.metadata().name, commit.partitionKey());
-            updateSendMessage(commit.withMutationId(MutationId.none()));
+            updateSendMessage(commit.withMutationIdAndShardEpoch(MutationId.none(), Epoch.EMPTY));
         }
 
         dispatchRefresh(refresh, tracked);
@@ -139,8 +141,9 @@ public class PaxosPrepareRefresh implements RequestCallbackWithFailure<PaxosPrep
     private boolean generateMutationIdAndPersistLocally(Committed commit, List<InetAddressAndPort> refresh)
     {
         String keyspaceName = commit.metadata().keyspace;
-        MutationId mutationId = MutationTrackingService.instance().nextMutationId(keyspaceName, commit.partitionKey().getToken());
-        updateSendMessage(commit.withMutationId(mutationId));
+        MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(keyspaceName, commit.partitionKey().getToken());
+        MutationId mutationId = idAndEpoch.id;
+        updateSendMessage(commit.withMutationIdAndShardEpoch(mutationId, idAndEpoch.epoch));
         selfCallbackDelivered = true;
 
         Response localResponse = null;
@@ -291,7 +294,7 @@ public class PaxosPrepareRefresh implements RequestCallbackWithFailure<PaxosPrep
 
             Message<Request> currentSend = send;
             if (!response.mutationId.isNone() && currentSend.payload.missingCommit.mutation.id().isNone())
-                updateSendMessage(currentSend.payload.missingCommit.withMutationId(response.mutationId));
+                updateSendMessage(currentSend.payload.missingCommit.withMutationIdAndShardEpoch(response.mutationId, response.shardEpoch));
 
             if (response.targetIndex != null && !reported[response.targetIndex])
             {

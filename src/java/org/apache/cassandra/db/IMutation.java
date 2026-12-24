@@ -30,13 +30,14 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.replication.MutationId;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.Epoch;
 
 public interface IMutation
 {
     long MAX_MUTATION_SIZE = DatabaseDescriptor.getMaxMutationSize();
 
     MutationId id();
-    IMutation withMutationId(MutationId mutationId);
+    IMutation withMutationIdAndShardEpoch(MutationId mutationId, Epoch shardEpoch);
     void apply();
     String getKeyspaceName();
     Collection<TableId> getTableIds();

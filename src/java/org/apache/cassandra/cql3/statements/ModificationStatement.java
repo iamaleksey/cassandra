@@ -108,7 +108,7 @@ import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
-import org.apache.cassandra.replication.MutationId;
+import org.apache.cassandra.replication.MutationIdAndShardEpoch;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -860,15 +860,15 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         {
             String keyspaceName = mutation.getKeyspaceName();
             Token token = mutation.key().getToken();
-            MutationId id = MutationTrackingService.instance().nextMutationId(keyspaceName, token);
+            MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(keyspaceName, token);
             try
             {
-                mutation = mutation.withMutationId(id);
+                mutation = mutation.withMutationIdAndShardEpoch(idAndEpoch.id, idAndEpoch.epoch);
                 mutation.apply();
             }
             finally
             {
-                MutationTrackingService.instance().completeLocalWrite(id);
+                MutationTrackingService.instance().completeLocalWrite(idAndEpoch.id);
             }
         }
 

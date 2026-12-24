@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.cassandra.distributed.test;
+package org.apache.cassandra.distributed.test.tracking;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -39,6 +39,7 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.replication.Shard;
 import org.apache.cassandra.replication.Version;
@@ -54,7 +55,7 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Removenode of a (dead) node in a tracked keyspace (single-token, no vnodes), exercising the removenode-side shard
- * sealing in {@link org.apache.cassandra.replication.SealingCoordinator#sealShardsAtMidLeave}.
+ * sealing in {@link org.apache.cassandra.tcm.sequences.UnbootstrapAndLeave}.
  * <p>
  * Removenode runs the same {@code PrepareLeave} -> {@code UnbootstrapAndLeave} sequence as decommission (separate
  * committed epochs, a {@code ProgressBarrier} that excludes the dead node), but the leaving node is <em>dead</em>:

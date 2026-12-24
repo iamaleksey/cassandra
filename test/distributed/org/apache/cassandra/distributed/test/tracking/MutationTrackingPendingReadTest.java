@@ -195,7 +195,7 @@ public class MutationTrackingPendingReadTest
                 Assert.assertEquals(1, secondIds.offsetCount());
 
                 // create a mutation
-                MutationId id = MutationTrackingService.instance().nextMutationId(keyspaceName, dk.getToken());
+                MutationId id = MutationTrackingService.instance().nextMutationId(keyspaceName, dk.getToken()).id;
                 SimpleBuilders.MutationBuilder builder = new SimpleBuilders.MutationBuilder(id, keyspaceName, dk);
                 PartitionUpdate.SimpleBuilder tableBuilder = builder.update(metadata);
                 tableBuilder.row(bytes(1)).add("v", 1);
@@ -311,7 +311,7 @@ public class MutationTrackingPendingReadTest
                                                                              Dispatcher.RequestTime.forImmediateExecution());
 
                 DecoratedKey unscanned = metadata.partitioner.decorateKey(bytes(2));
-                MutationId id = MutationTrackingService.instance().nextMutationId(keyspaceName, unscanned.getToken());
+                MutationId id = MutationTrackingService.instance().nextMutationId(keyspaceName, unscanned.getToken()).id;
                 SimpleBuilders.MutationBuilder builder = new SimpleBuilders.MutationBuilder(id, keyspaceName, unscanned);
                 builder.update(metadata).row(bytes(1)).add("v", 1);
                 Mutation mutation = builder.build();
@@ -372,7 +372,7 @@ public class MutationTrackingPendingReadTest
                 TableMetadata metadata = Schema.instance.getTableMetadata(keyspaceName, tableName);
                 DecoratedKey dk = metadata.partitioner.decorateKey(bytes(1));
 
-                MutationId id = MutationTrackingService.instance().nextMutationId(keyspaceName, dk.getToken());
+                MutationId id = MutationTrackingService.instance().nextMutationId(keyspaceName, dk.getToken()).id;
                 SimpleBuilders.MutationBuilder builder = new SimpleBuilders.MutationBuilder(id, keyspaceName, dk);
                 builder.update(metadata).row(bytes(1)).add("v", 1);
                 Mutation mutation = builder.build();
@@ -604,7 +604,7 @@ public class MutationTrackingPendingReadTest
                                    promise.isDone());
 
                 DecoratedKey dk = metadata.partitioner.decorateKey(bytes(1));
-                MutationId unwritten = MutationTrackingService.instance().nextMutationId(keyspaceName, dk.getToken());
+                MutationId unwritten = MutationTrackingService.instance().nextMutationId(keyspaceName, dk.getToken()).id;
                 Log2OffsetsMap.Mutable augmenting = new Log2OffsetsMap.Mutable();
                 augmenting.add(new ShortMutationId(unwritten));
                 MutationTrackingService.instance().localReads().acknowledgeReconcile(readId, augmenting);
@@ -702,7 +702,7 @@ public class MutationTrackingPendingReadTest
                 Assert.assertTrue("Expected an index read, got " + rangeRead.get(), rangeRead.get() instanceof PartialTrackedIndexRead);
 
                 DecoratedKey unscanned = metadata.partitioner.decorateKey(bytes(2));
-                MutationId written = MutationTrackingService.instance().nextMutationId(keyspaceName, unscanned.getToken());
+                MutationId written = MutationTrackingService.instance().nextMutationId(keyspaceName, unscanned.getToken()).id;
                 SimpleBuilders.MutationBuilder builder = new SimpleBuilders.MutationBuilder(written, keyspaceName, unscanned);
                 builder.update(metadata).row(bytes(1)).add("v", 1);
                 builder.build().apply();
@@ -724,7 +724,7 @@ public class MutationTrackingPendingReadTest
                 }
                 else
                 {
-                    MutationId unwritten = MutationTrackingService.instance().nextMutationId(keyspaceName, unscanned.getToken());
+                    MutationId unwritten = MutationTrackingService.instance().nextMutationId(keyspaceName, unscanned.getToken()).id;
                     Log2OffsetsMap.Mutable followUpAugmenting = new Log2OffsetsMap.Mutable();
                     followUpAugmenting.add(new ShortMutationId(unwritten));
                     localReads.acknowledgeReconcile(followUpId, followUpAugmenting);

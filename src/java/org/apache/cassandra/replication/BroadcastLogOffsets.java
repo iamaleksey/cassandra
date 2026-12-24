@@ -127,7 +127,6 @@ public class BroadcastLogOffsets
             MutationTrackingService.instance().updateReplicatedOffsets(replicatedOffsets.shardMetadata.keyspace,
                                                                        replicatedOffsets.shardMetadata.sinceEpoch,
                                                                        replicatedOffsets.shardMetadata.range,
-                                                                       replicatedOffsets.shardMetadata.participants,
                                                                        replicatedOffsets.replicatedOffsets,
                                                                        replicatedOffsets.durable,
                                                                        message.from());

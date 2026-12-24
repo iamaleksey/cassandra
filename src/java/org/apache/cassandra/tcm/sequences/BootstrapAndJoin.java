@@ -49,6 +49,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.replication.MutationTrackingService;
+import org.apache.cassandra.replication.MutationTrackingShards;
 import org.apache.cassandra.replication.SealingCoordinator;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
@@ -217,13 +218,16 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
             case START_JOIN:
                 try
                 {
+                    // seal the shards obsoleted by PREPARE_JOIN (range splits)
+                    if (MutationTrackingService.isEnabled())
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification);
                     SystemKeyspace.updateLocalTokens(finishJoin.tokens);
                     ClusterMetadataService.instance().commit(startJoin);
                 }
                 catch (Throwable e)
                 {
                     JVMStabilityInspector.inspectThrowable(e);
-                    logger.warn("Exception committing startJoin", e);
+                    logger.warn("Exception sealing obsoleted MT shards or committing startJoin", e);
                     return continuable();
                 }
 
@@ -231,11 +235,25 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
             case MID_JOIN:
                 try
                 {
+                    // seal the shards obsoleted by START_JOIN
+                    if (MutationTrackingService.isEnabled())
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification);
+                }
+                catch (Throwable e)
+                {
+                    JVMStabilityInspector.inspectThrowable(e);
+                    logger.warn("Exception sealing obsoleted MT shards during midJoin", e);
+                    return continuable();
+                }
+
+                try
+                {
                     Collection<Token> bootstrapTokens = SystemKeyspace.getSavedTokens();
                     ClusterMetadata metadata = ClusterMetadata.current();
                     Pair<MovementMap, MovementMap> movements = getMovementMaps(metadata);
                     MovementMap movementMap = movements.left;
                     MovementMap strictMovementMap = movements.right;
+
                     if (streamData)
                     {
                         boolean dataAvailable = bootstrap(bootstrapTokens,
@@ -317,12 +335,9 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
             case RETIRE_SINGLE_NODE_SEQUENCE:
                 try
                 {
+                    // seal the intermediate, over-replicated shards created during START_JOIN and obsoleted by FINISH_JOIN
                     if (MutationTrackingService.isEnabled())
-                    {
-                        SealingCoordinator.sealShardsAtFinishJoin(ClusterMetadata.current(),
-                                                                  latestModification.getEpoch(),
-                                                                  finishJoin.delta());
-                    }
+                        SealingCoordinator.seal(ClusterMetadata.current(), latestModification);
                     metadata = ClusterMetadataService.instance().commit(retireSequence());
                 }
                 catch (Throwable e)
@@ -377,10 +392,18 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
             default:
                 throw new IllegalStateException("Can't revert join from " + next);
         }
+
+        // cancelling a sequence creates new shards, superseding pre-existing ones as
+        // sharding machinery can only move forward: a sealed shard cannot be unsealed
+        MutationTrackingShards newShards =
+            metadata.mutationTrackingShards.forUpdatedWritePlacements(
+                metadata.schema, metadata.placements, placements, metadata.directory, metadata.nextEpoch());
+
         LockedRanges newLockedRanges = metadata.lockedRanges.unlock(lockKey);
         return metadata.transformer()
                        .withNodeState(startJoin.nodeId(), NodeState.REGISTERED)
                        .with(placements)
+                       .with(newShards)
                        .with(newLockedRanges);
     }
 
@@ -417,14 +440,6 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
         }
 
         StorageService.instance.repairPaxosForTopologyChange("bootstrap");
-
-        if (MutationTrackingService.isEnabled())
-        {
-            if (beingReplaced == null)
-                SealingCoordinator.sealShardsAtMidJoin(metadata, movements);
-            else
-                SealingCoordinator.sealShardsAtMidReplace(metadata, movements, metadata.directory.peerId(beingReplaced));
-        }
 
         List<Future<?>> bootstraps = new ArrayList<>();
         if (AccordService.instance().isEnabled())

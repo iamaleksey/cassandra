@@ -27,7 +27,6 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.utils.NullableSerializer;
 
 public final class ShardMetadata
 {
@@ -101,7 +100,4 @@ public final class ShardMetadata
             return size;
         }
     };
-
-    public static final org.apache.cassandra.io.VersionedSerializer<ShardMetadata, Version> nullableSerializer =
-        NullableSerializer.wrap(serializer);
 }

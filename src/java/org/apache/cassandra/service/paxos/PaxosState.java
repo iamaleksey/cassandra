@@ -739,8 +739,9 @@ public class PaxosState implements PaxosOperationLock
                     if (ksm != null
                         && MigrationRouter.shouldUseTrackedForWrites(ksm.name, mutation.getOnlyUpdate().metadata().id, mutation.key().getToken()))
                     {
-                        if (MutationTrackingService.instance().startWriting(mutation))
-                            MutationTrackingService.instance().finishWriting(mutation);
+                        MutationTrackingService.TrackedWrite write = MutationTrackingService.instance().prepareWrite(mutation);
+                        if (write.start())
+                            write.finish();
                     }
                     else if (ksm == null)
                     {

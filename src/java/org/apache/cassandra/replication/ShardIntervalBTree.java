@@ -22,6 +22,7 @@ import java.util.Comparator;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
 
@@ -142,6 +143,15 @@ final class ShardIntervalBTree
             sinceEpoch, null, null);
     }
 
+    @Nullable
+    Shard getCovering(Token token, long sinceEpoch)
+    {
+        return IntervalBTree.accumulate(
+            tree, PointQueryComparators.INSTANCE, token,
+            (epoch, ignore, shard, acc) -> shard.sinceEpoch == epoch ? shard : acc,
+            sinceEpoch, null, null);
+    }
+
     /**
      * Apply {@code consumer} to every shard whose range covers {@code token}.
      */
@@ -182,10 +192,10 @@ final class ShardIntervalBTree
             folder, null, accumulator);
     }
 
-    void forEachIntersecting(Collection<Range<Token>> ranges, Consumer<Shard> consumer)
+    void forEachIntersecting(Collection<Range<Token>> ranges, Predicate<Shard> filter, Consumer<Shard> consumer)
     {
         for (Shard shard : BTree.<Shard>iterable(tree))
-            if (shard.range.intersects(ranges))
+            if (filter.test(shard) && shard.range.intersects(ranges))
                 consumer.accept(shard);
     }
 
@@ -200,6 +210,16 @@ final class ShardIntervalBTree
             if (bounds.contains(rowRange.right) || rowRange.intersects(bounds))
                 consumer.accept(shard);
         }
+    }
+
+    /**
+     * Invoke {@code consumer} exactly once for each shard matching {@code filter}.
+     */
+    void forEach(Predicate<Shard> filter, Consumer<Shard> consumer)
+    {
+        for (Shard shard : BTree.<Shard>iterable(tree))
+            if (filter.test(shard))
+                consumer.accept(shard);
     }
 
     /**

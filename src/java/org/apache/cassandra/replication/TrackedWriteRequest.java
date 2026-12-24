@@ -229,7 +229,8 @@ public class TrackedWriteRequest
          * for the topology to change *right after* the write plan was created; if the Shard's participants
          * no longer match the calculated replicas, we need to retry, once.
          */
-        MutationId id = MutationTrackingService.instance().nextMutationId(keyspaceName, token);
+        MutationIdAndShardEpoch idAndEpoch = MutationTrackingService.instance().nextMutationId(keyspaceName, token);
+        MutationId id = idAndEpoch.id;
         Participants participants = MutationTrackingService.instance().getLogParticipants(id.asLogId());
         if (!participants.matches(plan.liveAndDown(), cm))
         {
@@ -246,7 +247,7 @@ public class TrackedWriteRequest
         logger.trace("Local tracked request {} {}", mutation, plan);
         writeMetrics.localRequests.mark();
 
-        mutation = mutation.withMutationId(id);
+        mutation = mutation.withMutationIdAndShardEpoch(idAndEpoch.id, idAndEpoch.epoch);
 
         if (logger.isTraceEnabled())
         {
@@ -566,7 +567,7 @@ public class TrackedWriteRequest
                     return;
                 }
 
-                Mutation result = counterMutation.applyCounterMutation(counterMutation.id());
+                Mutation result = counterMutation.applyCounterMutation();
                 handler.onResponse(null);
                 sendToReplicas(result, plan, handler, null);
             }

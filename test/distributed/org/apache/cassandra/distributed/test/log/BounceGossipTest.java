@@ -173,7 +173,7 @@ public class BounceGossipTest extends TestBaseImpl
     public void gossipPropagatesVersionTest() throws IOException
     {
         try (Cluster cluster = init(builder().withNodes(3)
-                                             .withConfig(config -> config.set("mutation_tracking.enabled", false).with(NETWORK, GOSSIP))
+                                             .withConfig(config -> config.with(NETWORK, GOSSIP))
                                              .withoutVNodes()
                                              .start()))
         {
